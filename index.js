@@ -344,6 +344,11 @@ function hasNoise(g) {
   return /[我你他她它咱俺的了是在和就也都那这边个些把被给让对从到很又再已经上来去过会要想能可该还才刚正只更最太不没]/.test(g)
 }
 
+/** 纯数字不做线索：错误码、版本号、时间戳只有字面巧合，没有语义。 */
+function isPureDigits(s) {
+  return /^\d+$/.test(String(s || ''))
+}
+
 function cueBigrams(s) {
   const clean = String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '')
   const out = []
@@ -381,7 +386,7 @@ export function buildCueIndex(cfg) {
     const manual = manualLine
       .split(/[,，、\s]+/)
       .map((s) => s.trim())
-      .filter((s) => s && !hasNoise(s) && !CUE_STOP.has(s))
+      .filter((s) => s && !hasNoise(s) && !CUE_STOP.has(s) && !isPureDigits(s))
       .slice(0, 10)
     const cand = new Map()
     for (const g of cueBigrams(title)) cand.set(g, (cand.get(g) || 0) + 3)
@@ -398,7 +403,7 @@ export function buildCueIndex(cfg) {
     // 权重 1、排不进前 40，直接被截掉——真命中就是这么丢的。
     // 现在：噪声与常见词先挡掉，再按「权重高优先、同权重 df 低优先」取前 10。
     const auto = [...e.cand.entries()]
-      .filter(([g]) => !CUE_STOP.has(g) && !hasNoise(g) && (df.get(g) || 0) <= limit)
+      .filter(([g]) => !CUE_STOP.has(g) && !hasNoise(g) && !isPureDigits(g) && (df.get(g) || 0) <= limit)
       .sort((a, b) => b[1] - a[1] || (df.get(a[0]) || 0) - (df.get(b[0]) || 0))
       .map(([g]) => g)
       .slice(0, 10)
@@ -459,8 +464,16 @@ export function findHints(cfg, text) {
     // cue 可能是 3–4 字的完整词（鱼香肉丝、窗口隔离），查询切出来的是 2 字组。
     // 只比相等的话，「鱼香肉丝」永远等不到「鱼香」——补了线索也命不中。
     for (const c of cueSet) {
+      if (isPureDigits(c)) continue
       // 命中后检查那个片段本身是不是泛词：cue「长期问题」被子串「问题」对上，不算命中。
-      const seg = c.length === 2 ? (qs.has(c) ? c : '') : [...qs].find((g) => c.includes(g)) || ''
+      // 子串命中还不够：命中的片段至少占 cue 的一半，否则「第一步加日志」会被「日志」两个字勾中。
+      const minLen = c.length <= 2 ? c.length : Math.ceil(c.length / 2)
+      const seg =
+        c.length === 2
+          ? qs.has(c)
+            ? c
+            : ''
+          : [...qs].find((g) => g.length >= minLen && c.includes(g)) || ''
       if (seg && !GENERIC_CUE.has(seg)) hit.push(c)
     }
     if (!hit.length) continue
