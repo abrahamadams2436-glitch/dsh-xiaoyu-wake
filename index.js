@@ -456,7 +456,15 @@ export function findHints(cfg, text) {
   for (const e of idx.entries) {
     const cueSet = e.cues || []
     const hit = []
-    for (const g of qs) if (cueSet.includes(g)) hit.push(g)
+    // cue 可能是 3–4 字的完整词（鱼香肉丝、窗口隔离），查询切出来的是 2 字组。
+    // 只比相等的话，「鱼香肉丝」永远等不到「鱼香」——补了线索也命不中。
+    for (const c of cueSet) {
+      if (c.length === 2) {
+        if (qs.has(c)) hit.push(c)
+      } else if ([...qs].some((g) => c.includes(g))) {
+        hit.push(c)
+      }
+    }
     if (!hit.length) continue
     const minDf = Math.min(...hit.map((g) => idx.df.get(g) || 99))
     const anyManual = hit.some((g) => (e.manualCues || []).includes(g))
@@ -468,6 +476,17 @@ export function findHints(cfg, text) {
     }
   }
   return best
+}
+
+/** 连续上限：同一个标题连续命中最多贴 cap 次，中间出现别的标题就重置。
+ *
+ *  为什么不是「出现过就划掉」：那会变成「第一次有迟疑、后面没有」，越答越顺越容易错。
+ *  为什么抽成纯函数：原来埋在 session/event 闭包里，只能靠真机连问四次验，抽出来才能测。
+ *  返回 { title, n, allow }。 */
+export function nextStreak(prev, title, cap = 3) {
+  const same = prev && prev.title === title
+  const n = (same ? Number(prev.n) || 0 : 0) + 1
+  return { title, n, allow: n <= cap }
 }
 
 /** 一行联想：60 字内、迟疑口吻、不出现技术词、不说教。
@@ -3094,13 +3113,9 @@ export function apply(ctx, rawConfig) {
         // 连续上限：同一标题连续命中最多贴 3 次，中间出现别的标题就重置。
         // 不是「出现过就划掉」——那会变成「第一次有迟疑、后面没有」，越答越顺。
         if (m) {
-          const streak = state.hintStreak || (state.hintStreak = { title: '', n: 0 })
-          if (streak.title === m.title) streak.n += 1
-          else {
-            streak.title = m.title
-            streak.n = 1
-          }
-          if (streak.n > 3) state.errPending = null
+          const s = nextStreak(state.hintStreak, m.title)
+          state.hintStreak = { title: s.title, n: s.n }
+          if (!s.allow) state.errPending = null
         }
         // 调用记录（方案定稿第④条：lookup 只做兜底，可查调用记录）。
         if (m) {
