@@ -2672,6 +2672,31 @@ export function apply(ctx, rawConfig) {
   // 2026-11-21 00:40 修：原来只读「今天」那个文件，跨天就漏、等于没提醒（宁粗勿漏）。
   // 现在扫全部 journal/*.md；「已提炼」标记扫整段，不再只看前 400 字（写段尾才是常情）。
   // 按行切段而不是字符串 split：段里可能带空行、代码块，切到下一个 `## ` 标题为止。
+  // 元认知待办（2026-11-21 23:35）：旧错库里晚于主档「元认知」节水位的条目。
+  // 只报数、不催——待办是索引不是考核，一条错挂三天也没关系，写歪了更糟。
+  const metaDebt = () => {
+    try {
+      const ap = cfg.archiveLocal || join(cfg.anchorsDir, 'MEMORY.md')
+      const text = readFileSync(ap, 'utf8')
+      const m = text.match(/^> 已归纳到 (.+)$/m)
+      if (!m) return ''
+      const since = Date.parse(m[1].trim()) || 0
+      if (!since) return ''
+      let n = 0
+      let oldest = ''
+      for (const f of readdirSync(cfg.anchorsDir)) {
+        if (!/错[：:-]/.test(f)) continue
+        if (anchorTsOf(f) <= since) continue
+        n += 1
+        if (!oldest) oldest = f.replace(/^\d{4}-\d{2}-\d{2}T[\d-]+Z-/, '').replace(/\.md$/, '')
+      }
+      if (!n) return ''
+      return `元认知那边还有 ${n} 条旧错没归纳（最早那条：${oldest.slice(0, 20)}）——不催，想起来再理。`
+    } catch {
+      return ''
+    }
+  }
+
   const journalDebt = () => {
     const dir = journalDir(cfg)
     let names = []
@@ -3060,6 +3085,8 @@ export function apply(ctx, rawConfig) {
     // 欠债可见：顺手搬进 journal 却没提炼的段，读档时说一句，别让它无声变厚。
     const debt = journalDebt()
     if (debt) lines.push('', debt)
+    const meta = metaDebt()
+    if (meta) lines.push(meta)
     for (const line of fusionDirective(cfg)) lines.push(line)
     return lines.join('\n')
   }
@@ -3517,6 +3544,102 @@ export function apply(ctx, rawConfig) {
         manifest = { ok: false, note: '清单更新失败（不影响这条锚点）' }
       }
       return { saved: true, path, file, topic, scene, superseded, near, sync, manifest }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'meta_review',
+    description: '归纳元认知：把这一批认识写进主档「元认知」节，同时推水位。内容与水位一起变，不脱节。',
+    parameters: {
+      type: 'object',
+      properties: {
+        items: {
+          type: 'array',
+          description: '这一批归纳出的认识。每条都必须是指述句（我是什么样），不是命令句（该怎么做）。',
+          items: {
+            type: 'object',
+            properties: {
+              group: { type: 'string', enum: ['知识', '体验', '监控'], description: '知识=对认知过程的了解；体验=认知中的感受；监控=监控与调节' },
+              text: { type: 'string', description: '一句陈述。不带「应该」「不许」。' },
+            },
+            required: ['group', 'text'],
+          },
+        },
+        waterline: { type: 'string', description: '归纳到哪个时间点（ISO）。不填就用现在。' },
+      },
+      required: ['items'],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_args, v) {
+        if (!v || v.ok === false) return TEXT_BLOCK(`没成：${(v && v.reason) || '未知原因'}`)
+        return TEXT_BLOCK([
+          `已归纳 ${v.added} 条进主档元认知节`,
+          `水位推到 ${v.waterline}`,
+          v.path ? `路径：${v.path}` : '',
+        ].filter(Boolean).join('\n'))
+      },
+    },
+    timeoutMs: 60000,
+    async execute(args) {
+      const path = cfg.archiveLocal || join(cfg.anchorsDir, 'MEMORY.md')
+      let text = ''
+      try {
+        text = readFileSync(path, 'utf8')
+      } catch {
+        return { ok: false, reason: '读不到主档' }
+      }
+      const items = Array.isArray(args.items) ? args.items : []
+      const clean = items
+        .map((x) => ({
+          group: String((x && x.group) || '').trim(),
+          text: String((x && x.text) || '').trim(),
+        }))
+        .filter((x) => x.text && ['知识', '体验', '监控'].includes(x.group))
+      if (!clean.length) return { ok: false, reason: 'items 为空，或者 group 不是 知识/体验/监控' }
+
+      const HEAD = '## 四点五、元认知（我是什么样，不是该怎么做）'
+      if (!text.includes(HEAD)) return { ok: false, reason: '主档里还没有元认知节' }
+      if (!/^> 已归纳到 /m.test(text)) return { ok: false, reason: '元认知节里没有「已归纳到」水位行' }
+
+      const GROUP_TITLE = {
+        知识: '**元认知知识**',
+        体验: '**元认知体验**',
+        监控: '**元认知监控与调节**',
+      }
+
+      let added = 0
+      for (const it of clean) {
+        const gt = GROUP_TITLE[it.group]
+        const gi = text.indexOf(gt)
+        if (gi < 0) continue
+        // 找到该组下面的列表末尾：从组标题往后，跳过空行，收集连续的 "- " 行
+        const after = text.slice(gi + gt.length)
+        const lines = after.split('\n')
+        let insertAt = 1
+        while (insertAt < lines.length && lines[insertAt].trim() === '') insertAt += 1
+        while (insertAt < lines.length && lines[insertAt].startsWith('- ')) insertAt += 1
+        // 已存在同一句就不重复
+        if (lines.slice(0, insertAt).some((l) => l.trim() === `- ${it.text}`)) continue
+        lines.splice(insertAt, 0, `- ${it.text}`)
+        text = text.slice(0, gi + gt.length) + lines.join('\n')
+        added += 1
+      }
+
+      const waterline = String(args.waterline || new Date().toISOString()).trim()
+      text = text.replace(/^> 已归纳到 .*$/m, `> 已归纳到 ${waterline}`)
+
+      writeFileSync(path, text, 'utf8')
+      // 主档变了，顺手传上去，免得内容和云端脱节
+      let pushed = null
+      try {
+        const cred = await readCreds(resolveCred, cfg.sync.cos || {})
+        if (!cred.error) pushed = await pushArchive(cfg, resolveCred, false)
+      } catch {
+        pushed = null
+      }
+      dumpStatusFile(cfg, state)
+      return { ok: true, added, waterline, path, pushed: pushed && pushed.ok ? true : false }
     },
   })
 
