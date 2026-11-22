@@ -1,0 +1,5 @@
+#!/bin/sh
+# 提交前把 client.js 里内联的本机状态换成空壳。
+# 那段含本机路径、桶名、记忆标题，属于运行期状态，不该进公开仓库或 npm 包。
+root="$(git rev-parse --show-toplevel)"
+node "$root/tools/strip-status.mjs" "$root" && git add client.js
