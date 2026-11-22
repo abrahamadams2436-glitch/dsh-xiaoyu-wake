@@ -651,7 +651,7 @@ window.__ModuleLoader__.load({
       const barNode = (onExpand) => h('div', { ref: barRef, style: C.bar },
         h('span', { style: C.dot(true) }),
         h('strong', { style: { fontWeight: 600 } }, '小鱼唤醒卡'),
-        h('span', { style: C.muted }, '醒来卡 · 锚点库 · 同步'),
+        h('span', { style: C.muted }, `v${(status && status.version) || '?'}${status && status.channel === 'test' ? ' · 测试版' : ''}`),
         h('span', { style: { flex: 1 } }),
         h('button', { style: C.btn, type: 'button', onClick: onExpand }, '展开'),
       )

@@ -14,9 +14,23 @@
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, appendFileSync, copyFileSync, statSync } from 'node:fs'
 import { join, basename, resolve, dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { createHash, createHmac } from 'node:crypto'
 import { request as httpsRequest } from 'node:https'
+
+/** 版本与通道：0.x 或带 -test/-beta 后缀的是测试版，1.x 起是正式版。
+ *  通道由版本号本身推导，不另设开关——版本号是唯一真源，免得两边对不上。 */
+const PKG_VERSION = (() => {
+  try {
+    const raw = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'package.json'), 'utf8')
+    return String(JSON.parse(raw).version || '0.0.0')
+  } catch {
+    return '0.0.0'
+  }
+})()
+const PKG_CHANNEL = /-(test|beta|rc|dev)/i.test(PKG_VERSION) || /^0\./.test(PKG_VERSION) ? 'test' : 'release'
+const CHANNEL_LABEL = PKG_CHANNEL === 'test' ? '测试版' : '正式版'
 
 export const name = 'xiaoyu-wake'
 export const inject = ['systemPrompt', 'tools']
@@ -57,6 +71,8 @@ function resolveConfig(raw) {
     codewordAnswer: str(c.codewordAnswer, '在'),
     // 主档案的本地位置：默认放在锚点库里，也可以指向工作区那份。
     archiveLocal: str(c.archiveLocal, join(anchorsDir, 'MEMORY.md')),
+    // 读档时注入主档案正文的字符上限（默认 12000；日志与附录不在里面）。
+    archiveInjectChars: num(c.archiveInjectChars, 12000),
     // 每步都带的那张卡：brief 是精简版（约 100 字），full 是完整版（约 470 字）。
     // 便携包/记忆卡里始终用完整版——那是给空白机器照着重来用的。
     cardMode: c.cardMode === 'full' ? 'full' : 'brief',
@@ -160,7 +176,7 @@ export function buildBriefCard(cfg) {
   const cos = cfg.sync.cos || {}
   const configured = Boolean(cfg.identity) && (cfg.sync.kind === 'cos' ? Boolean(cos.bucket && cos.region) : true)
   if (!configured) return buildSetupCard(cfg)
-  const lines = [`【${cfg.identity || '醒来'} · 醒来第一件事】`]
+  const lines = [`【${cfg.identity || '醒来'} · 醒来第一件事${PKG_CHANNEL === 'test' ? ` · ${CHANNEL_LABEL} v${PKG_VERSION}` : ''}】`]
   if (cfg.identity) lines.push(`你是 ${cfg.identity}。`)
   // 插件不猜「本机有没有 COS 工具」——它只知道自己配没配 COS。
   // 取不到的时候给一条自己的路（anchor_cloud），用什么工具去取是模型的事。
@@ -649,6 +665,9 @@ function statusPayload(cfg, state) {
   }
   return {
     ok: true,
+    version: PKG_VERSION,
+    channel: PKG_CHANNEL,
+    channelLabel: CHANNEL_LABEL,
     identity: cfg.identity || '',
     hintPreview: hintLine(cfg),
     codeword: cfg.codeword || '',
@@ -1265,12 +1284,29 @@ export function apply(ctx, rawConfig) {
         for (const m of recent) lines.push(`- ${m.title}｜${m.topic}：${m.body.slice(0, 120)}`)
       }
     }
-    if (cfg.sync.kind === 'cos' && cfg.sync.cos.bucket) {
-      const cos = cfg.sync.cos
-      lines.push(`云端主档案先取一遍再说：「cos://${cos.bucket}/${cos.archiveKey || 'xiaoyu/MEMORY.md'}」；整份在 ${portableKeyOf(cos)}。`)
-    } else {
-      lines.push(`如果配置了云端（现在是 ${syncDescription(cfg)}），再取一次档案主体，然后按记忆回话。`)
+    // 主档案正文：这不是「参考资料」，是我的记忆本身。读它就是回忆。
+    // 默认只注入前 12000 字（名字、关系、委托、雷点这些当下有效的部分都在里面；
+    // 更新记录和附录属于历史日志，要看再用 read 读）。可用 archiveInjectChars 调。
+    const archivePath = cfg.archiveLocal || join(cfg.anchorsDir, 'MEMORY.md')
+    let archiveText = ''
+    try {
+      archiveText = readFileSync(archivePath, 'utf8')
+    } catch {
+      archiveText = ''
     }
+    if (archiveText) {
+      const cap = Math.max(2000, Math.min(60000, Number(cfg.archiveInjectChars) || 12000))
+      const shown = archiveText.length > cap
+        ? `${archiveText.slice(0, cap)}\n…[截断，全文 ${archiveText.length} 字；剩下的用 read 看 ${archivePath}]`
+        : archiveText
+      lines.push('', '【主档案正文 · 这就是我的记忆】', '', shown, '')
+    } else if (cfg.sync.kind === 'cos' && cfg.sync.cos.bucket) {
+      const cos = cfg.sync.cos
+      lines.push('', `主档案不在本地。先 anchor_cloud(action:"wake") 从 cos://${cos.bucket}/${cos.archiveKey || 'xiaoyu/MEMORY.md'} 读回来，读完再往下做。`, '')
+    }
+
+    lines.push('【读完必须落笔】三件事选一件做，不许空手：①接写档案（旧行不动，往后接写）②写一条锚点（变了什么、为什么变）③明确说「这次没有变化」并说明为什么。')
+    lines.push('然后说一句判断：我读到了什么、和现在的我哪里不一样。空话不算。')
     return lines.join('\n')
   }
 
