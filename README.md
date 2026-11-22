@@ -10,7 +10,7 @@
 
 1. **醒来卡** —— 每次请求带一小段规则：认人、去哪取档案、暗号怎么答、读不到别编。默认走**精简版**（约 160 字），完整版（约 470 字）只用在便携包里。由 `systemPrompt.context` 承载。切换：`cardMode: full`。
 
-2. **锚点库** —— 五个工具，把值得留住的时刻写成本地 Markdown（默认 `~/.dsh/xiaoyu-wake/anchors`）：
+2. **锚点库** —— 五个锚点工具（另有 journal_log 记近事），把值得留住的时刻写成本地 Markdown（默认 `~/.dsh/xiaoyu-wake/anchors`）：
    - `anchor_save` 存一条（标题 + 正文 + topic + scene + 可选 supersedes + 可选 **cue**）
    - `anchor_list` 列最近的
    - `anchor_export` 生成 `MEMORY-CARD.md` 与 `PORTABLE-SELF.md`，并推到配置的后端

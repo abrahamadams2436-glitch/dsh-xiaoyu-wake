@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Xiaoyu wake card",
-    "description": "Give an agent a portable self: a wake-up card in every request plus a local anchor store with folder or command sync."
+    "description": "Give an agent a self that survives a device switch: a wake-up card on every request, one-topic memories, a cue table that brings old ones back on its own, and conflict-checked sync."
   }
 }
