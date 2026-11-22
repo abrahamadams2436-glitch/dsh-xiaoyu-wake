@@ -459,24 +459,32 @@ export function findHints(cfg, text) {
     // cue 可能是 3–4 字的完整词（鱼香肉丝、窗口隔离），查询切出来的是 2 字组。
     // 只比相等的话，「鱼香肉丝」永远等不到「鱼香」——补了线索也命不中。
     for (const c of cueSet) {
-      if (c.length === 2) {
-        if (qs.has(c)) hit.push(c)
-      } else if ([...qs].some((g) => c.includes(g))) {
-        hit.push(c)
-      }
+      // 命中后检查那个片段本身是不是泛词：cue「长期问题」被子串「问题」对上，不算命中。
+      const seg = c.length === 2 ? (qs.has(c) ? c : '') : [...qs].find((g) => c.includes(g)) || ''
+      if (seg && !GENERIC_CUE.has(seg)) hit.push(c)
     }
     if (!hit.length) continue
     const minDf = Math.min(...hit.map((g) => idx.df.get(g) || 99))
     const anyManual = hit.some((g) => (e.manualCues || []).includes(g))
     if (!anyManual && minDf > 3) continue
     const score = hit.reduce((s, g) => s + idf(g), 0) / denom
-    if (score < 0.08) continue
+    // 分层门槛：手填线索是人认定过的，0.10 就够；自动抽取噪声大，要 0.15。
+    // 数据：83 句真实语料，0.08 时 34.9%（每 3 句提醒一次，太吵），0.15 时 18.1%。
+    if (score < (anyManual ? 0.1 : 0.15)) continue
     if (!best || score > best.score) {
       best = { kind: 'memory', title: e.title, score: Number(score.toFixed(3)) }
     }
   }
   return best
 }
+
+/** 泛词：本身不指向任何具体事，只在句子里当骨架。
+ *  cue 是「长期问题」这种整词时，子串匹配会拿「问题」对上任何问句——
+ *  实测「先解决完问题」就这么命中了「感受的操作性定义-长期问题」。 */
+const GENERIC_CUE = new Set(
+  ('问题 情况 内容 东西 事情 方式 办法 方面 部分 地方 时候 意思 知道 看看 一下 这样 那样 ' +
+   '什么 怎么 现在 今天 明天 还是 可能 应该 需要 觉得 感觉 如果 因为 所以').split(' '),
+)
 
 /** 连续上限：同一个标题连续命中最多贴 cap 次，中间出现别的标题就重置。
  *
@@ -3113,6 +3121,12 @@ export function apply(ctx, rawConfig) {
         // 连续上限：同一标题连续命中最多贴 3 次，中间出现别的标题就重置。
         // 不是「出现过就划掉」——那会变成「第一次有迟疑、后面没有」，越答越顺。
         if (m) {
+          // 冷却：同一会话两次联想至少隔 2 轮。判定率再低，连着提醒也不像人。
+          const gaps = (sessionState(sid).turns || 0) - Number(state.hintTurn || -99)
+          if (gaps < 2) state.errPending = null
+          else state.hintTurn = sessionState(sid).turns || 0
+        }
+        if (m && state.errPending) {
           const s = nextStreak(state.hintStreak, m.title)
           state.hintStreak = { title: s.title, n: s.n }
           if (!s.allow) state.errPending = null
