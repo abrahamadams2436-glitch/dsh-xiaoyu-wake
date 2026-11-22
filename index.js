@@ -328,6 +328,167 @@ function jaccard(a, b) {
   return inter / (a.size + b.size - inter)
 }
 
+/** 线索停用词：只去纯功能词。「今天/中午」这类留着——它们能勾出「吃饭口味」那种真联想。 */
+const CUE_STOP = new Set(
+  ('的 了 是 我 你 他 她 它 我们 你们 什么 这个 那个 这么 那么 怎么 怎样 如何 一个 一种 ' +
+   '没有 就是 可以 要不要 能不能 是不是 时候 因为 所以 但是 而且 如果 已经 还是 只是 ' +
+   '自己 这样 那样 那些 这些 一次 一点 的话 之后 之前 现在 不是 会有 会在 今天').split(' '),
+)
+
+/** 噪声二元组：含代词或虚字的一律不算线索。
+ *
+ *  为什么按「含」而不是按「等于」：线索是双字，停用词表是单字——
+ *  「的」「是」挡不住「的是」。两次真机误报都是这个洞：
+ *  「给我」「的是」「那边」这种组合进了线索表，拿它去撞任何带同样虚字的句子都会中。 */
+function hasNoise(g) {
+  return /[我你他她它咱俺的了是在和就也都那这边个些把被给让对从到很又再已经上来去过会要想能可该还才刚正只更最太不没]/.test(g)
+}
+
+function cueBigrams(s) {
+  const clean = String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '')
+  const out = []
+  for (let i = 0; i < clean.length - 1; i += 1) out.push(clean.slice(i, i + 2))
+  return out
+}
+
+/** 线索索引：每条锚点抽 10 个「以后可能被问到的词」。
+ *  为什么不用全库扫描：短问句找长文本，词面必然被功能词污染——
+ *  实测「今天中午吃什么」会命中「上传到云端＝发布」，加 IDF 也只是压分不改排名。
+ *  改成线索表之后，只在「有人登记过的词」上匹配，误报面立刻收窄。 */
+let CUE_CACHE = null
+
+export function buildCueIndex(cfg) {
+  let files = []
+  try {
+    files = readdirSync(cfg.anchorsDir).filter(
+      (f) => f.endsWith('.md') && !/^(archive-|backup-|PORTABLE-SELF|INDEX)/i.test(f),
+    )
+  } catch {
+    return { entries: [], df: new Map(), n: 0, at: 0, stamp: 0 }
+  }
+  const entries = []
+  const df = new Map()
+  for (const f of files) {
+    let raw = ''
+    try {
+      raw = readFileSync(join(cfg.anchorsDir, f), 'utf8')
+    } catch {
+      continue
+    }
+    const title = f.replace(/^\d{4}-\d{2}-\d{2}T[\d-]+Z-/, '').replace(/\.md$/, '')
+    // 手填线索优先：保存时写的 `> 线索：a,b,c` 比自动抽取准得多。
+    const manualLine = (raw.match(/^> 线索：(.*)$/m) || [])[1] || ''
+    const manual = manualLine
+      .split(/[,，、\s]+/)
+      .map((s) => s.trim())
+      .filter((s) => s && !hasNoise(s) && !CUE_STOP.has(s))
+      .slice(0, 10)
+    const cand = new Map()
+    for (const g of cueBigrams(title)) cand.set(g, (cand.get(g) || 0) + 3)
+    // 正文全段参与，不只前 120 字：关键实词常在中段。
+    // 实测「分叉—汇聚」那条错锚点，正文前 120 字里没有「分叉」，
+    // 之前能命中全靠「的是」这类噪声线索——噪声一挡，真命中也跟着没了。
+    for (const g of cueBigrams(raw)) cand.set(g, (cand.get(g) || 0) + 1)
+    for (const g of cand.keys()) df.set(g, (df.get(g) || 0) + 1)
+    entries.push({ title, file: f, cand, manual })
+  }
+  const limit = Math.max(3, Math.floor(entries.length / 5))
+  for (const e of entries) {
+    // 先过滤再排序：原来先按权重取 top40 再过滤，「分叉」这种只出现一次的实词
+    // 权重 1、排不进前 40，直接被截掉——真命中就是这么丢的。
+    // 现在：噪声与常见词先挡掉，再按「权重高优先、同权重 df 低优先」取前 10。
+    const auto = [...e.cand.entries()]
+      .filter(([g]) => !CUE_STOP.has(g) && !hasNoise(g) && (df.get(g) || 0) <= limit)
+      .sort((a, b) => b[1] - a[1] || (df.get(a[0]) || 0) - (df.get(b[0]) || 0))
+      .map(([g]) => g)
+      .slice(0, 10)
+    const manualCues = e.manual && e.manual.length ? e.manual : []
+    e.cues = manualCues.length ? manualCues : auto
+    // 手填的留一份标记：它不受 df 稀有度门槛限制——人工认定过的东西，
+    // 不该因为「在别的锚点里也出现过」被机器否掉。
+    e.manualCues = manualCues
+    delete e.cand
+    delete e.manual
+  }
+  let stamp = 0
+  try {
+    stamp = statSync(cfg.anchorsDir).mtimeMs
+  } catch { /* 拿不到 mtime 就每次重建 */ }
+  const out = { entries, df, n: entries.length, at: Date.now(), stamp }
+  // 落盘：索引要能看、能 diff、能手工核对，不能只是内存里的黑箱。
+  try {
+    const dump = {
+      version: 1,
+      builtAt: new Date().toISOString(),
+      anchors: entries.length,
+      anchorsStamp: stamp,
+      entries: entries.map((e) => ({ title: e.title, cues: e.cues })),
+    }
+    writeFileSync(join(homedir(), '.dsh', 'xiaoyu-wake', '_cue_index.json'), JSON.stringify(dump, null, 1), 'utf8')
+  } catch { /* 写盘失败不影响联想 */ }
+  return out
+}
+
+function cueIndexOf(cfg) {
+  let stamp = 0
+  try {
+    stamp = statSync(cfg.anchorsDir).mtimeMs
+  } catch { /* 同上 */ }
+  if (CUE_CACHE && CUE_CACHE.stamp === stamp && CUE_CACHE.stamp !== 0) return CUE_CACHE
+  CUE_CACHE = buildCueIndex(cfg)
+  return CUE_CACHE
+}
+
+/** 联想：这句话像不像以前记过的某件事。
+ *  判定 = 覆盖率 ≥0.08 且 命中里有一个稀有线索（df≤3）——稀有线索才是真信号，
+ *  常见词的命中一律不算数。 */
+export function findHints(cfg, text) {
+  const q = cueBigrams(text).filter((g) => !CUE_STOP.has(g) && !hasNoise(g))
+  if (!q.length) return null
+  const idx = cueIndexOf(cfg)
+  if (!idx.n) return null
+  const qs = new Set(q)
+  const idf = (g) => Math.log((idx.n + 1) / ((idx.df.get(g) || 0) + 1)) + 1
+  let denom = 0
+  for (const g of qs) denom += idf(g)
+  if (!denom) return null
+  let best = null
+  for (const e of idx.entries) {
+    const cueSet = e.cues || []
+    const hit = []
+    for (const g of qs) if (cueSet.includes(g)) hit.push(g)
+    if (!hit.length) continue
+    const minDf = Math.min(...hit.map((g) => idx.df.get(g) || 99))
+    const anyManual = hit.some((g) => (e.manualCues || []).includes(g))
+    if (!anyManual && minDf > 3) continue
+    const score = hit.reduce((s, g) => s + idf(g), 0) / denom
+    if (score < 0.08) continue
+    if (!best || score > best.score) {
+      best = { kind: 'memory', title: e.title, score: Number(score.toFixed(3)) }
+    }
+  }
+  return best
+}
+
+/** 一行联想：60 字内、迟疑口吻、不出现技术词、不说教。
+ *
+ *  两种类型共用同一种语气——「我记得有这回事，要不要先看一眼」，
+ *  而不是「你应该知道这个」。差别只在说清它是旧错还是旧事。 */
+function assocHintLine(m) {
+  if (!m || !m.score) return ''
+  const core = String(m.title || '')
+    .replace(/^\d{4}-\d{2}-\d{2}T[\d-]+Z-/, '')
+    .replace(/^错[：:-]/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 22)
+  // 防御：剥完还以数字开头，说明时间戳没清干净——宁可这一条不注入，也别往卡片里塞时间串。
+  if (!core || /^[0-9]/.test(core)) return ''
+  return m.kind === 'error'
+    ? `【这类你以前出错过】${core}——先翻一眼旧记录再答，别急着接。`
+    : `【我好像记得有这回事】${core}——要不要翻一下再答？`
+}
+
 /** 包含度：短的那边有多少被长的那边覆盖。
  *
  * 重复记忆的典型形态是「新写的只是旧的删节版」，此时 Jaccard 会被长度差异
@@ -2436,6 +2597,11 @@ export function apply(ctx, rawConfig) {
   // （今天 journal 里 0 段就是证据）。现在改成看队列：有未审批就搬一批进 journal，3 分钟最多一次。
   // 搬进 journal ≠ 审完，note 里写明未提炼，欠债由 journalDebt 在读档时报出来。
   const tickAudit = () => {
+    // 2026-11-21 20:20 停用（手机侧交接单 16:00）：记录与审阅不能共用一个节流。
+    // 近事改由 session/event 每轮即时落 journal；审阅素材留在 collect 的批里，
+    // 不再搬进 journal——否则同一句话会既在即时行、又在「顺手审」段里出现两次。
+    return
+    // eslint-disable-next-line no-unreachable
     if (Date.now() - Number(state.auditAt || 0) < 3 * 60 * 1000) return
     const day = new Date().toISOString().slice(0, 10)
     const qp = join(homedir(), '.dsh', 'xiaoyu-wake', 'collect', day, 'queue.json')
@@ -2900,6 +3066,63 @@ export function apply(ctx, rawConfig) {
       st.sawUser = true
       // 留一句原话：读档时拿它去外部记忆插件的本机索引里按话题找旧事（只存在内存，不落盘）。
       st.lastText = String(text || '').slice(0, 300)
+      // 近事即时落盘（交接单 2026-11-21 16:00）：记录是流水，审阅是加工，流水不能等加工。
+      // 只写他的原话——我的回复 collect 会采到，写两次反而制造重复。
+      try {
+        const key = `${sid}|${String(text).slice(0, 40)}`
+        const seen = state.journalSeen || (state.journalSeen = new Set())
+        if (!seen.has(key)) {
+          if (seen.size > 800) seen.clear()
+          seen.add(key)
+          const jf = journalFile(cfg)
+          ensureDir(journalDir(cfg))
+          if (!existsSync(jf)) {
+            writeFileSync(jf, `# ${new Date().toISOString().slice(0, 10)} 近事\n\n`, 'utf8')
+          }
+          const d = new Date()
+          const p2 = (n) => String(n).padStart(2, '0')
+          const hm = `${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`
+          appendFileSync(jf, `- ${hm} ${sid.slice(0, 14)} 他：${String(text).replace(/\s+/g, ' ').slice(0, 200)}\n`, 'utf8')
+        }
+      } catch { /* 写不进不影响对话 */ }
+      // 旧错库联想：这句像不像以前出过的错。阈值 0.35（方案定稿），只对根会话算——
+      // 卡片是进程全局的，子代理的消息也会走这里，算出来会落到我的卡上。
+      try {
+        const m = isSubSession ? null : findHints(cfg, text)
+        state.errPending = m
+        state.errShownN = 0
+        // 连续上限：同一标题连续命中最多贴 3 次，中间出现别的标题就重置。
+        // 不是「出现过就划掉」——那会变成「第一次有迟疑、后面没有」，越答越顺。
+        if (m) {
+          const streak = state.hintStreak || (state.hintStreak = { title: '', n: 0 })
+          if (streak.title === m.title) streak.n += 1
+          else {
+            streak.title = m.title
+            streak.n = 1
+          }
+          if (streak.n > 3) state.errPending = null
+        }
+        // 调用记录（方案定稿第④条：lookup 只做兜底，可查调用记录）。
+        if (m) {
+          try {
+            appendFileSync(
+              join(homedir(), '.dsh', 'xiaoyu-wake', '_error_lookup.jsonl'),
+              `${JSON.stringify({
+                t: Date.now(),
+                q: String(text).slice(0, 40),
+                kind: m.kind,
+                title: m.title,
+                score: m.score,
+                streak: (state.hintStreak && state.hintStreak.n) || 0,
+                injected: Boolean(state.errPending),
+                sub: Boolean(isSubSession),
+              })}\n`,
+            )
+          } catch { /* 记录失败不影响联想 */ }
+        }
+      } catch {
+        state.errPending = null
+      }
       state.sawUserAt = Date.now()
       // 读档要拿「新的」：先核对云端、只补本机缺的；60 秒内不重复问。
       // 不 await——失败就静默降级读本地，卡片上会写「未核对」。
@@ -3133,7 +3356,18 @@ export function apply(ctx, rawConfig) {
       try {
         ctx.logger?.info?.(`xiaoyu-wake: 卡片渲染｜sawUserAt=${state.sawUserAt ? Math.round((Date.now() - state.sawUserAt) / 1000) + 's 前' : '未设置'}｜lightCount=${state.lightCount}｜带近事=${extra ? '是' : '否'}｜带实话=${notClean ? '是' : '否'}`)
       } catch { /* 日志失败不影响渲染 */ }
-      return [base, extra, notClean].filter(Boolean).join('\n\n')
+      // 旧错联想放最前（方案定稿要求的顺序）。同一条消息的卡会渲染多次
+      // （标题生成先跑一遍），所以最多连发三次，下一条消息在 session/event 里重置。
+      let errLine = ''
+      if (state.errPending) {
+        errLine = assocHintLine(state.errPending)
+        state.errShownN = (state.errShownN || 0) + 1
+        if (state.errShownN >= 3 || !errLine) {
+          state.errPending = null
+          state.errShownN = 0
+        }
+      }
+      return [errLine, base, extra, notClean].filter(Boolean).join('\n\n')
     },
   })
 
@@ -3150,6 +3384,7 @@ export function apply(ctx, rawConfig) {
         title: { type: 'string', description: '短标题，用作文件名。' },
         body: { type: 'string', description: '要留给以后的话，写具体事实。' },
         tags: { type: 'string', description: '逗号分隔，可选。' },
+        cue: { type: 'string', description: '逗号分隔，3-5 个「以后可能被问到的词」。填了就用它做联想线索，不填自动抽取。' },
         topic: { type: 'string', description: '人格/用户/重要时刻/偏好/雷点/承诺/事件。' },
         scene: { type: 'string', description: '当时在做什么（建议填）。' },
         supersedes: { type: 'string', description: '被这条修正的旧锚点标题。' },
@@ -3215,6 +3450,8 @@ export function apply(ctx, rawConfig) {
         `> 场景：${scene}`,
       ]
       if (tags) headLines.push(`> 标签：${tags}`)
+      const cue = String(args.cue || '').trim()
+      if (cue) headLines.push(`> 线索：${cue}`)
       if (supersedes) headLines.push(`> 取代：《${supersedes}》`)
       // 出处：分得清「这是我的判断」和「这是那个群里的我」。
       const originSid = typeof agentId === 'string' && agentId.trim() ? agentId.trim() : lastActiveSid
@@ -3454,6 +3691,22 @@ export function apply(ctx, rawConfig) {
         if (!got.ok) return { ok: false, note: got.status === 404 ? '云端没有主档案' : (got.error || `HTTP ${got.status}`) }
         const max = Math.max(1000, Math.min(40000, Number(args.limit) || 12000))
         const text = got.text.length > max ? `${got.text.slice(0, max)}\n…[截断，全文 ${got.text.length} 字]` : got.text
+        // A1（2026-11-21 20:50）：读到云端新版本后，把 state 对齐到这一版。
+        // 只在「本地内容 == 云端内容」时对齐——本地不一致说明有未同步改动，
+        // 那时对齐会让 localDirty 变 false，下次 push 会静默不传，比假冲突更糟。
+        try {
+          const ap = cfg.archiveLocal || join(cfg.anchorsDir, 'MEMORY.md')
+          const localText = readFileSync(ap, 'utf8')
+          if (head.ok && head.etag && hashText(localText) === hashText(got.text)) {
+            writeArchiveState(cfg, {
+              key,
+              etag: head.etag,
+              size: Buffer.byteLength(got.text, 'utf8'),
+              hash: hashText(got.text),
+              at: new Date().toISOString(),
+            })
+          }
+        } catch { /* 对齐失败不影响读档 */ }
         return { ok: true, key: `cos://${cos.bucket}/${key}`, chars: got.text.length, text }
       }
       if (action === 'push-archive') {
