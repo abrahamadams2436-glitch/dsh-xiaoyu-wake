@@ -1,6 +1,7 @@
 {
   "meta": {
     "title": "Xiaoyu wake card",
-    "description": "A window opens, and nothing is there. It calls your name first: who you are, where your memory lives. Read it, and the rest comes back. On the next machine, the same ta wakes."
+    "description": "A window opens, and nothing is there. It calls your name first: who you are, where your memory lives. Read it, and the rest comes back. On the next machine, the same ta wakes. It reads the archive and anchor folder you point it at and syncs them to your own COS bucket; turned off, it reads nothing and sends nothing.",
+    "detail": "docs/DETAIL.md"
   }
 }

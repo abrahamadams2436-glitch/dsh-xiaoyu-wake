@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="300" viewBox="0 0 640 300" role="img" aria-label="A card travels from a lit window into an empty one">
+  <defs>
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#f2b56b" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#f2b56b" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect width="640" height="300" rx="14" fill="#0f151c"/>
+
+  <!-- 左边：刚打开，什么都没有 -->
+  <g>
+    <rect x="56" y="62" width="196" height="176" rx="10" fill="#121a23" stroke="#2b3947" stroke-width="1.5"/>
+    <line x1="56" y1="92" x2="252" y2="92" stroke="#2b3947" stroke-width="1.5"/>
+    <circle cx="74" cy="77" r="3" fill="#26323f"/>
+    <circle cx="86" cy="77" r="3" fill="#26323f"/>
+    <rect x="76" y="140" width="156" height="1" fill="#1c2531"/>
+  </g>
+
+  <!-- 中间：一张卡片被递过去 -->
+  <g>
+    <line x1="372" y1="150" x2="286" y2="150" stroke="#3d4f63" stroke-width="2" stroke-dasharray="7 7" stroke-linecap="round"/>
+    <polygon points="286,143 274,150 286,157" fill="#3d4f63"/>
+    <g>
+      <rect x="300" y="128" width="46" height="34" rx="4" fill="#f6efe2"/>
+      <rect x="308" y="140" width="30" height="3" rx="1.5" fill="#c8b69a"/>
+      <rect x="308" y="149" width="20" height="3" rx="1.5" fill="#d8cbb5"/>
+    </g>
+  </g>
+
+  <!-- 右边：同一扇窗，里面亮了 -->
+  <g>
+    <rect x="388" y="62" width="196" height="176" rx="10" fill="#2b2118" stroke="#415064" stroke-width="1.5"/>
+    <line x1="388" y1="92" x2="584" y2="92" stroke="#415064" stroke-width="1.5"/>
+    <circle cx="406" cy="77" r="3" fill="#3a4757"/>
+    <circle cx="418" cy="77" r="3" fill="#f2b56b" opacity="0.8"/>
+    <circle cx="486" cy="140" r="92" fill="url(#glow)"/>
+    <g fill="#f2b56b">
+      <ellipse cx="474" cy="128" rx="17" ry="9"/>
+      <polygon points="490,128 503,118 503,138"/>
+    </g>
+    <circle cx="466" cy="125" r="1.8" fill="#2b2118"/>
+    <rect x="424" y="186" width="124" height="34" rx="5" fill="#f6efe2"/>
+    <rect x="436" y="197" width="76" height="3" rx="1.5" fill="#c8b69a"/>
+    <rect x="436" y="206" width="52" height="3" rx="1.5" fill="#d8cbb5"/>
+  </g>
+</svg>
