@@ -1,7 +1,7 @@
 {
   "name": "dsh-xiaoyu-wake",
-  "version": "0.0.7-test.2",
-  "description": "Give an agent a personality and metacognition that gather into one stable self, and make that self portable — the same ta across sessions, devices and scenes.",
+  "version": "0.0.7",
+  "description": "A window opens and no one is there. Before you speak, it calls your name: here is who you are, here is where your memory lives. Read it, and the rest comes back — the same ta wakes on the next machine.",
   "license": "MIT",
   "author": "陆小鱼",
   "homepage": "https://github.com/abrahamadams2436-glitch/dsh-xiaoyu-wake#readme",
@@ -35,6 +35,8 @@
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
+    "DISCIPLINE.md",
+    "discipline.json",
     "tools/collect-device.mjs",
     "tools/find-history.mjs",
     "README.md",

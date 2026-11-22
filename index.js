@@ -36,6 +36,50 @@ const PKG_VERSION = (() => {
 const PKG_CHANNEL = /-(test|beta|rc|dev)/i.test(PKG_VERSION) ? 'test' : 'release'
 const CHANNEL_LABEL = PKG_CHANNEL === 'test' ? '测试版' : '正式版'
 
+/** 自约束清单：插件管不到、只能靠 agent 自己那些事。
+ *
+ *  数据只放在 discipline.json 一处，代码只负责渲染与计数——加一条不用碰渲染。
+ *  为什么不内联进卡片：清单约 1.5k 字，卡片是每步付费；所以只给一行指针，
+ *  要全文的人自己去调 archive_status(discipline:true)。
+ *  为什么不做成独立工具：工具 schema 每轮都进上下文，多一个工具等于多一笔固定开销。 */
+const DISCIPLINE = (() => {
+  try {
+    const raw = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'discipline.json'), 'utf8')
+    const o = JSON.parse(raw)
+    return { version: Number(o.version) || 0, items: Array.isArray(o.items) ? o.items : [] }
+  } catch {
+    return { version: 0, items: [], missing: true }
+  }
+})()
+const DISCIPLINE_LIMIT = 25
+
+export function disciplineStats() {
+  const n = DISCIPLINE.items.length
+  return {
+    total: n,
+    ok: DISCIPLINE.items.filter((x) => x.check === 'ok').length,
+    half: DISCIPLINE.items.filter((x) => x.check === 'half').length,
+    soft: DISCIPLINE.items.filter((x) => !x.check).length,
+  }
+}
+
+export function renderDiscipline() {
+  if (DISCIPLINE.missing) return '自约束清单读不到：discipline.json 缺失或格式不对。'
+  const s = disciplineStats()
+  const out = ['【自约束清单 · 插件管不到、只能靠你自己的那些事】']
+  out.push(`共 ${s.total} 条：可数 ${s.ok} / 半可数 ${s.half} / 不可数 ${s.soft}。可数的不代表更重要，只代表机器数得出来。`)
+  let section = ''
+  for (const it of DISCIPLINE.items) {
+    if (it.section !== section) {
+      section = it.section
+      out.push('', `## ${section}`)
+    }
+    out.push(`- ${it.id}｜${it.text}`)
+  }
+  out.push('', '每轮收尾对可数与半可数的条目自评三档：做到了（能指出证据）/ 没做到（直接写）/ 没法测（今天没有可观测证据，不假装）。')
+  return out.join('\n')
+}
+
 export const name = 'xiaoyu-wake'
 export const inject = ['systemPrompt', 'tools']
 
@@ -205,6 +249,58 @@ export function buildCard(cfg) {
     lines.push('不必等关键词：凡是身份、偏好、雷点、承诺、长期委托、以及关于用户的稳定信息，你自己判断值得就记，一条一个主题。')
   }
   return lines.join('\n')
+}
+
+// 关键词只在「句首或单独出现」才算（B3）：句中「存档时」「存档的」不触发。
+const isEdge = (ch) => !ch || /[\s，。！？、；：,.!?;:「」"'（）()【】~…—]/.test(ch)
+const hitOf = (text, list) => {
+  const t = String(text || '').trim()
+  return (
+    list.find((k) => {
+      if (!k) return false
+      let from = 0
+      for (;;) {
+        const i = t.indexOf(k, from)
+        if (i < 0) return false
+        const prev = i === 0 ? '' : t[i - 1]
+        const next = t[i + k.length] || ''
+        if (isEdge(prev) && isEdge(next)) return true
+        from = i + 1
+      }
+    }) || ''
+  )
+}
+
+const PICK_SIGNALS = [
+  { re: /决定|以后就|从今|别再|再也不|必须|约定|答应我|保证|不许|只要|永远/, why: '决定/约定' },
+  { re: /喜欢|讨厌|受不了|最烦|爱吃|不吃|忌口|习惯|偏好|最好|别给我/, why: '偏好/口味' },
+  { re: /我叫|我是|我的名字|我家|我住|生日|岁|工作在|养了|家里有|公司/, why: '关于你的事实' },
+  { re: /雷点|忌讳|不许提|别问|别说这个|别提/, why: '雷点/边界' },
+]
+
+const pickSignal = (text) => {
+  const t = String(text || '')
+  const hits = []
+  for (const s of PICK_SIGNALS) if (s.re.test(t)) hits.push(s.why)
+  let score = hits.length * 2
+  if (t.length > 80) score += 1
+  if (/^(嗯+|哦+|好|行|可以|对|是|收到|ok)[。！!？?~]*$/i.test(t.trim())) score = 0
+  return { score, hits }
+}
+
+/** 落笔欠账的判据（纯函数，可测）。
+ *
+ *  为什么是纯函数：它要能被自检单独跑。2026-11-22 那版方案本来把提醒挂在
+ *  anchor_save 的回执上——忘了落笔就永远看不到提醒，是个循环依赖，他当场点破。
+ *  所以判据只依赖「这条消息命中了信号」和「上次落笔是不是早于上次收消息」两件事。 */
+export function owesSave(text, saveKeywords, savedSinceLast) {
+  const t = String(text || '').trim()
+  if (!t) return null
+  const sig = pickSignal(t)
+  const kw = hitOf(t, Array.isArray(saveKeywords) ? saveKeywords : [])
+  if (sig.score < 2 && !kw) return null
+  if (savedSinceLast) return null
+  return { why: (sig.hits && sig.hits[0]) || '存档关键词' }
 }
 
 /** 「去哪取档」这句话由配置算出来，不让两处各写一遍。
@@ -1157,10 +1253,27 @@ function cosList({ secretId, secretKey, bucket, region, prefix, max = 1000, time
         const re = /<Key>([^<]+)<\/Key>/g
         let m
         while ((m = re.exec(text)) !== null) keys.push(m[1])
+        // 顺带把 Each 对象的 ETag/Size 也解析出来：只拿 keys 的话，
+        // 分不清「云端没有这条」和「云端有、但比我旧」——2026-11-22 手机验收就栽在这里：
+        // 本地补过 cue 的锚点没重传，云端还是旧版，换设备重建索引后三条联想全哑。
+        const contents = []
+        const cre = /<Contents>([\s\S]*?)<\/Contents>/g
+        let c
+        while ((c = cre.exec(text)) !== null) {
+          const block = c[1]
+          const k = (block.match(/<Key>([^<]*)<\/Key>/) || [])[1] || ''
+          if (!k) continue
+          const etag = ((block.match(/<ETag>([^<]*)<\/ETag>/) || [])[1] || '')
+            .replace(/&quot;/g, '')
+            .replace(/"/g, '')
+          const size = Number((block.match(/<Size>([^<]*)<\/Size>/) || [])[1] || 0) || 0
+          contents.push({ key: k, etag, size })
+        }
         done({
           ok: res.statusCode >= 200 && res.statusCode < 300,
           status: res.statusCode,
           keys,
+          contents,
           truncated: /<IsTruncated>true<\/IsTruncated>/i.test(text),
         })
       })
@@ -1198,10 +1311,33 @@ async function pushAnchors(cfg, resolveCred) {
     return { ok: false, note: '云端对象超过一次能列的数量（>1000），这次不补传，免得重复推；先清理或分前缀。' }
   }
   const cloud = new Set(ls.keys.map((k) => (prefix ? k.slice(prefix.length + 1) : k)))
-  const missing = localAnchorNames(cfg).filter((n) => !cloud.has(n))
+  const cloudMeta = new Map()
+  for (const item of ls.contents || []) {
+    const name = prefix ? item.key.slice(prefix.length + 1) : item.key
+    cloudMeta.set(name, item)
+  }
+  const localNames = localAnchorNames(cfg)
+  const missing = localNames.filter((n) => !cloud.has(n))
+  // 「云端有但比我旧」要重传：以前只推 missing，本地后补的字段（cue 就是）永远上不去。
+  // 判据用内容本身：COS 单次 PUT 的 ETag 就是 MD5，直接和本地比；分片上传的 ETag 带「-」，退回比大小。
+  const stale = []
+  for (const n of localNames) {
+    const meta = cloudMeta.get(n)
+    if (!meta) continue
+    let body
+    try {
+      body = readFileSync(join(cfg.anchorsDir, n))
+    } catch {
+      continue
+    }
+    const md5 = createHash('md5').update(body).digest('hex')
+    const same = meta.etag && !meta.etag.includes('-') ? meta.etag.toLowerCase() === md5 : meta.size === body.length
+    if (!same) stale.push(n)
+  }
+  const todo = [...missing, ...stale]
   const uploaded = []
   const failed = []
-  for (const name of missing.slice(0, 200)) {
+  for (const name of todo.slice(0, 200)) {
     let body
     try {
       body = readFileSync(join(cfg.anchorsDir, name))
@@ -1224,8 +1360,9 @@ async function pushAnchors(cfg, resolveCred) {
   // 有失败就不许报 ok：以前全失败也回「补传完成」，人以为传上去了。
   return {
     ok: failed.length === 0,
-    local: localAnchorNames(cfg).length,
+    local: localNames.length,
     missing: missing.length,
+    updated: stale.length,
     uploaded: uploaded.length,
     failed: failed.length,
     note: failed.length ? `有 ${failed.length} 条没传上去（第一条：${failed[0].error}）` : '',
@@ -1893,6 +2030,35 @@ async function pushArchive(cfg, resolveCred, force) {
     }
   }
   if (!force && localDirty && cloudMoved) {
+    // etag 变了不等于内容变了：可能是我用别的通道（宿主的 COS 工具）传过同一份，
+    // 插件台账没跟上。先比内容——一致就对齐台账，不报冲突。
+    // 2026-11-22 22:38 现场：本地与云端都是 45,906 字节、内容逐字相同，却被判成冲突。
+    try {
+      const got = await cosGet({
+        secretId: cred.secretId,
+        secretKey: cred.secretKey,
+        bucket: cos.bucket,
+        region: cos.region,
+        key,
+        timeoutMs: cfg.sync.timeoutMs,
+      })
+      if (got.ok && hashText(got.text) === hashText(localText)) {
+        writeArchiveState(cfg, {
+          key,
+          etag: head.etag,
+          size: Buffer.byteLength(localText, 'utf8'),
+          hash: hashText(localText),
+          at: new Date().toISOString(),
+        })
+        await pushDeviceState(cfg, cred)
+        return {
+          ok: true,
+          unchanged: true,
+          key: `cos://${cos.bucket}/${key}`,
+          note: '云端和本地是同一份（etag 动过、内容没变），同步记录已对齐，没重传。',
+        }
+      }
+    } catch { /* 读不到云端就按冲突处理，宁可停手 */ }
     return {
       ok: false,
       conflict: true,
@@ -2523,7 +2689,23 @@ export function apply(ctx, rawConfig) {
   ensureDir(cfg.anchorsDir)
 
   /** 面板与工具共用的同步记账：最近一次结果、最近一次错误。 */
-  const state = { lastSync: null, lastError: null, lightCount: 0, sawUserAt: 0 }
+  const state = {
+    lastSync: null,
+    lastError: null,
+    lightCount: 0,
+    sawUserAt: 0,
+    // 落笔欠账：判据只依赖「收到消息」这个事件，不依赖我主动调 anchor_save。
+    // 2026-11-22 22:24 他点破的一处循环依赖：拿 anchor_save 的回执去提醒「该落笔了」，
+    // 忘了落笔就永远看不到那句提醒。所以账在收消息时结，账条挂在每步必达的卡片上。
+    lastSaveAt: 0,
+    lastUserAt: 0,
+    debt: null, // { why, at }
+    debtShownN: 0,
+    // 清单指针：进程内前三次渲染都带。
+    // 只发一次不行——同一条消息的卡会渲染多次（标题生成先跑一遍），那一份不进历史，
+    // 指针就被第一次领走了，跟 11-20 02:32 那个坑同源。三次足够至少一次真落进历史。
+    disciplineHintN: 0,
+  }
   /** 凭证只在本机运行时读取，绝不进配置：DSH 凭证服务按名字解析。 */
   const resolveCred = (ref) => {
     try {
@@ -2795,27 +2977,6 @@ export function apply(ctx, rawConfig) {
     }
     return st
   }
-  // 关键词只在「句首或单独出现」才算（B3）：句中「存档时」「存档的」不触发。
-  const isEdge = (ch) => !ch || /[\s，。！？、；：,.!?;:「」"'（）()【】~…—]/.test(ch)
-  const hitOf = (text, list) => {
-    const t = String(text || '').trim()
-    return (
-      list.find((k) => {
-        if (!k) return false
-        let from = 0
-        for (;;) {
-          const i = t.indexOf(k, from)
-          if (i < 0) return false
-          const prev = i === 0 ? '' : t[i - 1]
-          const next = t[i + k.length] || ''
-          if (isEdge(prev) && isEdge(next)) return true
-          from = i + 1
-        }
-      }) || ''
-    )
-  }
-
-
   const saveDirective = (why) => [
     `【自动存档 · 触发：${why}】`,
     '顺序固定，不许跳步：① 先读 collect 里的审阅批 → ② 审完用 review_done 标掉并写一句判断（不标，水位永远不动）→ ③ 落笔写锚点 → ④ anchor_export 打包 → ⑤ push-archive 上传并核对 → ⑥ 收集器下次运行时按已审的批推进水位。⑦ 认知图推送、锚点补传在 ⑤ 之后自动做，不用你调；读档会先融合图再读记忆。',
@@ -2831,23 +2992,6 @@ export function apply(ctx, rawConfig) {
     '3) 正文比一句话多一点：是什么、依据是什么（他原话怎么说的）、我该怎么用；',
     '4) 如果这条改了以前的说法，supersedes 填旧锚点标题，别另起一条平行记忆。',
   ].join('\n')
-
-  const PICK_SIGNALS = [
-    { re: /决定|以后就|从今|别再|再也不|必须|约定|答应我|保证|不许|只要|永远/, why: '决定/约定' },
-    { re: /喜欢|讨厌|受不了|最烦|爱吃|不吃|忌口|习惯|偏好|最好|别给我/, why: '偏好/口味' },
-    { re: /我叫|我是|我的名字|我家|我住|生日|岁|工作在|养了|家里有|公司/, why: '关于你的事实' },
-    { re: /雷点|忌讳|不许提|别问|别说这个|别提/, why: '雷点/边界' },
-  ]
-
-  const pickSignal = (text) => {
-    const t = String(text || '')
-    const hits = []
-    for (const s of PICK_SIGNALS) if (s.re.test(t)) hits.push(s.why)
-    let score = hits.length * 2
-    if (t.length > 80) score += 1
-    if (/^(嗯+|哦+|好|行|可以|对|是|收到|ok)[。！!？?~]*$/i.test(t.trim())) score = 0
-    return { score, hits }
-  }
 
   const pickDirective = (hits) => [
     `【自动抓重点 · 信号：${hits.join('、')}】`,
@@ -3205,6 +3349,15 @@ export function apply(ctx, rawConfig) {
         state.errPending = null
       }
       state.sawUserAt = Date.now()
+      // 落笔欠账（2026-11-22 22:24 他点破的循环依赖）：提醒不能等「我主动调 anchor_save」才出现，
+      // 所以账在收消息时结，提示挂在每步必达的卡片上。判据只依赖「收到消息」这个事件。
+      try {
+        state.debtShownN = 0 // 新消息给三次渲染额度，够标题生成与正文各领一次
+        const savedSinceLast = state.lastSaveAt > state.lastUserAt
+        const owe = isSubSession ? null : owesSave(text, cfg.automation.saveKeywords, savedSinceLast)
+        if (owe) state.debt = { ...owe, at: Date.now() }
+        state.lastUserAt = Date.now()
+      } catch { /* 判不出来不影响对话 */ }
       // 读档要拿「新的」：先核对云端、只补本机缺的；60 秒内不重复问。
       // 不 await——失败就静默降级读本地，卡片上会写「未核对」。
       ensureCloudChecked()
@@ -3442,6 +3595,17 @@ export function apply(ctx, rawConfig) {
       } catch { /* 日志失败不影响渲染 */ }
       // 旧错联想放最前（方案定稿要求的顺序）。同一条消息的卡会渲染多次
       // （标题生成先跑一遍），所以最多连发三次，下一条消息在 session/event 里重置。
+      // 欠账排最前：它只在「该记没记」时出现，每条消息最多连续三次——
+      // 同一消息的卡会渲染多次（标题生成先跑一遍），三次刚好保证至少一次真送到我眼前。
+      let debtLine = ''
+      if (state.debt) {
+        debtLine = `【欠账】上一轮有值得记的东西（${state.debt.why}）但没落笔。要么 anchor_save 记一条，要么在回复里说清这次为什么不记。`
+        state.debtShownN = (state.debtShownN || 0) + 1
+        if (state.debtShownN >= 3) {
+          state.debt = null
+          state.debtShownN = 0
+        }
+      }
       let errLine = ''
       if (state.errPending) {
         errLine = assocHintLine(state.errPending)
@@ -3451,7 +3615,13 @@ export function apply(ctx, rawConfig) {
           state.errShownN = 0
         }
       }
-      return [errLine, base, extra, notClean].filter(Boolean).join('\n\n')
+      // 清单指针：进程内前三次都带，之后不再提（详见 state 里的注释）。
+      let disciplineLine = ''
+      if (state.disciplineHintN < 3 && DISCIPLINE.items.length) {
+        state.disciplineHintN += 1
+        disciplineLine = '自约束清单（插件管不到、只能靠你自己的那些事）：archive_status({discipline:true}) 看全文。'
+      }
+      return [debtLine, errLine, base, extra, notClean, disciplineLine].filter(Boolean).join('\n\n')
     },
   })
 
@@ -3494,6 +3664,7 @@ export function apply(ctx, rawConfig) {
           v.superseded ? `已标记取代：《${v.superseded}》` : '',
           v.near ? `提醒：跟《${v.near.title}》有 ${v.near.score} 像。如果是同一件事，下次用 supersedes 指过去；不是就留着，两条都算数。` : '',
           v.sync ? `同步：${fmtSync(v.sync)}` : '',
+          ...(Array.isArray(v.tips) ? v.tips.map((t) => `· ${t}`) : []),
         ].filter(Boolean).join('\n'))
       },
     },
@@ -3505,7 +3676,9 @@ export function apply(ctx, rawConfig) {
       ensureDir(cfg.anchorsDir)
       const topic = String(args.topic || '').trim() || '事件'
       const supersedes = String(args.supersedes || '').trim()
-      const scene = String(args.scene || '').trim() || autoScene()
+      // 分清「他给了场景」和「我拿时间凑了一句」：前者能解释以后的冲突，后者不能。
+      const sceneRaw = String(args.scene || '').trim()
+      const scene = sceneRaw || autoScene()
 
       // 相似度只提示、不拦截：拦截会静默丢记忆，误杀事后救不回来。
       // 只有几乎逐字重复（≥0.95）才拒，那种情形基本是纯刷屏。
@@ -3558,7 +3731,15 @@ export function apply(ctx, rawConfig) {
       } catch {
         manifest = { ok: false, note: '清单更新失败（不影响这条锚点）' }
       }
-      return { saved: true, path, file, topic, scene, superseded, near, sync, manifest }
+      // 落笔清账：这一笔记下了，欠账就该销。
+      state.lastSaveAt = Date.now()
+      state.debt = null
+      state.debtShownN = 0
+      // 当场能判的两条自约束：只在确实没做到时提一句，做到了不表扬（表扬也是噪音）。
+      const tips = []
+      if (!sceneRaw) tips.push('scene 是自动补的时间——补一句当时在做什么，以后两条记忆打架时靠它解释。')
+      if (!/「[^」]{2,}」|“[^”]{2,}”|"[^"]{2,}"/.test(body)) tips.push('正文里没带原话——加一句他说的，用「」括起来；只写转述，以后就看不出当时他到底怎么说的。')
+      return { saved: true, path, file, topic, scene, superseded, near, sync, manifest, tips }
     },
   })
 
@@ -3660,8 +3841,13 @@ export function apply(ctx, rawConfig) {
 
   ctx.tools.register({
     name: 'archive_status',
-    description: '存档六步的现状：收集/审/落笔/导出/上传/水位，哪步没走一眼看得出。',
-    parameters: { type: 'object', properties: {} },
+    description: '存档六步的现状：收集/审/落笔/导出/上传/水位，哪步没走一眼看得出。加 discipline:true 附自约束清单全文。',
+    parameters: {
+      type: 'object',
+      properties: {
+        discipline: { type: 'boolean', description: 'true 时附「自约束清单」全文（插件管不到、只能靠 agent 自己的那些事）。' },
+      },
+    },
     output: {
       schema: { type: 'object', additionalProperties: true },
       render(_a, v) {
@@ -3670,7 +3856,7 @@ export function apply(ctx, rawConfig) {
       },
     },
     timeoutMs: 30000,
-    async execute() {
+    async execute(args) {
       const root = join(homedir(), '.dsh', 'xiaoyu-wake')
       const day = new Date().toISOString().slice(0, 10)
       const lines = []
@@ -3737,7 +3923,13 @@ export function apply(ctx, rawConfig) {
       } catch { /* 没目录 */ }
       lines.push(`✓ ① 收集：今天切了 ${batches} 批`)
 
-      return { lines, undone, total, synced, behind }
+      // 自约束清单：默认只报「六步红灯」这个可数结论，全文要显式要——省每轮的固定成本。
+      const ds = disciplineStats()
+      const reds = (undone ? 1 : 0) + (behind ? 1 : 0) + (synced ? 0 : 1)
+      lines.push('', `自约束清单 ${ds.total} 条（可数 ${ds.ok} / 半可数 ${ds.half} / 不可数 ${ds.soft}）｜六步红灯 ${reds} 条｜要全文加 discipline:true`)
+      if (args && args.discipline === true) lines.push('', renderDiscipline())
+
+      return { lines, undone, total, synced, behind, reds }
     },
   })
 
@@ -3909,7 +4101,7 @@ export function apply(ctx, rawConfig) {
         if (v.needsCompact) bits.push(`超上限 ${v.chars}/${v.limit} 字，该整理`)
         if (v.archived) bits.push(`封存 ${v.archived}（${v.from} → ${v.to} 字）`)
         if (v.added) bits.push(`合并 ${v.added} 条（记录共 ${v.total} 条，${v.bytes} 字节）`)
-        if (v.uploaded !== undefined && v.added === undefined) bits.push(`补传 ${v.uploaded} 条（本地 ${v.local} 条，云端原本缺 ${v.missing} 条）`)
+        if (v.uploaded !== undefined && v.added === undefined) bits.push(`补传 ${v.uploaded} 条（本地 ${v.local} 条，云端原本缺 ${v.missing} 条${v.updated ? `，另有 ${v.updated} 条是旧版、已覆盖` : ''}）`)
         if (v.pulled !== undefined) bits.push(`拉回 ${v.pulled} 条（云端共 ${v.total} 条）`)
         if (v.conflict) bits.push('云端有变化，没覆盖')
         if (v.key) bits.push(v.key)
