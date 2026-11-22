@@ -2637,9 +2637,21 @@ export function apply(ctx, rawConfig) {
   // （今天 journal 里 0 段就是证据）。现在改成看队列：有未审批就搬一批进 journal，3 分钟最多一次。
   // 搬进 journal ≠ 审完，note 里写明未提炼，欠债由 journalDebt 在读档时报出来。
   const tickAudit = () => {
-    // 2026-11-21 20:20 停用（手机侧交接单 16:00）：记录与审阅不能共用一个节流。
-    // 近事改由 session/event 每轮即时落 journal；审阅素材留在 collect 的批里，
-    // 不再搬进 journal——否则同一句话会既在即时行、又在「顺手审」段里出现两次。
+    // 2026-11-22 01:10：改成「只报积压、不搬内容」。
+    // 此前停用整个函数，记录那半被 journal 接住了，审阅那半没人接——
+    // 结果积压滚成 33 批，最后只能批量标 done，判断质量打折。
+    // 审是判断，插件代替不了；能做的是让积压一直看得见，不滚大。
+    try {
+      const day = new Date().toISOString().slice(0, 10)
+      const qp = join(homedir(), '.dsh', 'xiaoyu-wake', 'collect', day, 'queue.json')
+      const q = JSON.parse(readFileSync(qp, 'utf8'))
+      const undone = (q.batches || []).filter((x) => !x.done)
+      state.auditDebt = undone.length
+        ? { n: undone.length, oldest: String(undone[0].file || '').replace(/\.md$/, '') }
+        : null
+    } catch {
+      state.auditDebt = null
+    }
     return
     // eslint-disable-next-line no-unreachable
     if (Date.now() - Number(state.auditAt || 0) < 3 * 60 * 1000) return
@@ -3394,7 +3406,10 @@ export function apply(ctx, rawConfig) {
       // B1 只催不写：聊够量了在卡里提一句，不自动记。
       const hint = state.auditPrompt ? '这轮聊了不少，可以顺手记一句。' : ''
       if (state.auditPrompt) state.auditPrompt = false
-      return [block, hint].filter(Boolean).join('\n')
+      const auditLine = state.auditDebt
+        ? `采集队列里还有 ${state.auditDebt.n} 批没审（最早 ${state.auditDebt.oldest}）——顺手审掉，别攒。`
+        : ''
+      return [block, hint, auditLine].filter(Boolean).join('\n')
       ctx.logger?.info?.('xiaoyu-wake: 轻读档已注入（全局通道）')
       return block
     } catch (e) {
