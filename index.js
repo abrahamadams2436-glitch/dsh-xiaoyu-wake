@@ -3644,6 +3644,89 @@ export function apply(ctx, rawConfig) {
   })
 
   ctx.tools.register({
+    name: 'archive_status',
+    description: '存档六步的现状：收集/审/落笔/导出/上传/水位，哪步没走一眼看得出。',
+    parameters: { type: 'object', properties: {} },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        if (!v || !v.lines) return TEXT_BLOCK('读不到状态')
+        return TEXT_BLOCK(v.lines.join('\n'))
+      },
+    },
+    timeoutMs: 30000,
+    async execute() {
+      const root = join(homedir(), '.dsh', 'xiaoyu-wake')
+      const day = new Date().toISOString().slice(0, 10)
+      const lines = []
+      const fmt = (ms) => {
+        if (!ms) return '无'
+        const d = new Date(ms)
+        const p2 = (n) => String(n).padStart(2, '0')
+        return `${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`
+      }
+
+      // ② 审：队列里还没标 done 的批
+      let undone = 0
+      let total = 0
+      try {
+        const q = JSON.parse(readFileSync(join(root, 'collect', day, 'queue.json'), 'utf8'))
+        total = (q.batches || []).length
+        undone = (q.batches || []).filter((b) => !b.done).length
+      } catch { /* 没队列 */ }
+      lines.push(`${undone ? '✗' : '✓'} ② 审：${undone ? `还有 ${undone} 批没审（共 ${total}）` : '队列干净'}`)
+
+      // ③ 落笔：最新锚点时间
+      let newestAnchor = 0
+      try {
+        for (const f of readdirSync(cfg.anchorsDir)) {
+          if (!f.endsWith('.md') || /^(archive-|backup-|PORTABLE-SELF|INDEX)/i.test(f)) continue
+          const ms = anchorTsOf(f)
+          if (ms > newestAnchor) newestAnchor = ms
+        }
+      } catch { /* 读不到 */ }
+      lines.push(`· ③ 落笔：最新锚点 ${fmt(newestAnchor)}（这步不硬拦——硬拦会逼人为过闸门乱写）`)
+
+      // ④ 导出：便携包 vs 主档 / 最新锚点
+      let portableAt = 0
+      try {
+        portableAt = statSync(join(root, 'anchors', 'PORTABLE-SELF.md')).mtimeMs
+      } catch { /* 没有便携包 */ }
+      const behind = portableAt === 0 || portableAt < newestAnchor
+      lines.push(`${behind ? '✗' : '✓'} ④ 导出：${portableAt ? fmt(portableAt) : '还没导出过'}${behind ? '（落后于最新锚点，push-archive 会自动补）' : ''}`)
+
+      // ⑤ 上传：本地主档 vs 上次同步记录
+      let archiveAt = 0
+      let synced = false
+      try {
+        const st = JSON.parse(readFileSync(join(cfg.anchorsDir, '.archive-state.json'), 'utf8'))
+        archiveAt = Date.parse(st.at) || 0
+        const ap = cfg.archiveLocal || join(cfg.anchorsDir, 'MEMORY.md')
+        const raw = readFileSync(ap)
+        synced = st.hash === hashText(raw.toString('utf8'))
+      } catch { /* 没状态文件 */ }
+      lines.push(`${synced ? '✓' : '✗'} ⑤ 上传：${synced ? `已同步（${fmt(archiveAt)}）` : '本地主档有未上传改动'}`)
+
+      // ⑥ 水位
+      let wmAt = ''
+      try {
+        const wm = JSON.parse(readFileSync(join(root, 'watermark.json'), 'utf8'))
+        wmAt = wm.updatedAt || ''
+      } catch { /* 没水位 */ }
+      lines.push(`${wmAt ? '✓' : '✗'} ⑥ 水位：${wmAt ? fmt(Date.parse(wmAt)) : '没有水位文件'}`)
+
+      // ① 收集：今天切了多少
+      let batches = 0
+      try {
+        batches = readdirSync(join(root, 'collect', day)).filter((f) => /^batch-\d+\.md$/.test(f)).length
+      } catch { /* 没目录 */ }
+      lines.push(`✓ ① 收集：今天切了 ${batches} 批`)
+
+      return { lines, undone, total, synced, behind }
+    },
+  })
+
+  ctx.tools.register({
     name: 'anchor_list',
     description: '列出最近的锚点。',
     parameters: {
@@ -3939,6 +4022,15 @@ export function apply(ctx, rawConfig) {
               if (pushed && typeof pushed === 'object') pushed.anchorsBackfill = pa.uploaded
             }
           } catch { /* 补传失败不挡存档，下次再补 */ }
+          // 第④步固化（2026-11-22）：导出便携包。
+          // 这一步原来全靠自觉，漏了没感觉——但便携包是换设备时唯一读的东西，
+          // 落后就等于那边读到一个旧自我。既然它总在主档之后，就顺手做掉。
+          try {
+            const built = await exportPortable(cfg, resolveCred)
+            if (built && built.ok) {
+              if (pushed && typeof pushed === 'object') pushed.portableRefreshed = true
+            }
+          } catch { /* 导出失败不挡上传，下次再导 */ }
         }
         return pushed
       }
