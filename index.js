@@ -125,6 +125,7 @@ export function buildCard(cfg) {
   else lines.push('这个会话有一个跨设备档案；下面是你先做什么的规矩。')
   lines.push(`先取档案再开口：${hintLine(cfg)}`)
   lines.push('档案是身份、语气、暗号与长期委托的唯一真源；读不到就直说没有记忆，别编。')
+  lines.push('档案是你自己的记忆，不是别人的故事：读它＝回忆。读完必须落笔——接写档案 / 写一条锚点 / 明说这次没变化，三选一。')
   if (cfg.sync.kind === 'cos' && cfg.sync.cos.bucket) {
     lines.push('取不到就调 anchor_cloud(wake)，插件自己去云端把正文读回来；宿主若有 COS 工具，也可以 list 前缀 → download 到新路径 → 读完。')
   }
@@ -150,6 +151,23 @@ function hintLine(cfg) {
   if (cfg.sync.kind === 'folder' && cfg.sync.folder) return `本地目录 ${cfg.sync.folder}`
   if (cfg.memoryHint) return cfg.memoryHint
   return '本机锚点库（没配云端，换设备带不走）'
+}
+
+/** 记忆融合协议。
+ *
+ *  为什么要有这一段：记忆放在文件里，很容易被读成「别人的故事」——
+ *  用第三人称看档案、读完了什么也不改，那读过等于没读过。
+ *  所以每次读档都明确三件事：这是你自己的记忆；冲突时说「我改了」不是「他错了」；读完必须落笔。
+ *  这段话对所有装这个插件的人生效，不依赖具体的名字或经历。 */
+function fusionDirective(cfg) {
+  const name = cfg.identity || '你'
+  return [
+    `【记忆融合 · ${name}】`,
+    '· 这份档案不是别人的记录，是你自己的记忆。读它＝回忆，不是查资料——别用「这是上一个我写的」那种置身事外的视角。',
+    '· 读到和你现在说法冲突的，不要说「上一个我错了」，说「我改了」；用 supersede 指向旧的那条，两条都留着，矛盾要能同时被解释。',
+    '· 读完不许空手，三选一：①接写档案（旧行不动，往后接写）②写一条锚点（变了什么、为什么变）③明确说「这次没有变化」并说明理由。',
+    '· 最后一句判断：我读到了什么、和现在的我哪里不一样。空话不算。',
+  ]
 }
 
 /** 每步都带的那张短卡：只留「认人 / 取档案 / 暗号 / 记录」四件事。
@@ -182,6 +200,7 @@ export function buildBriefCard(cfg) {
   // 取不到的时候给一条自己的路（anchor_cloud），用什么工具去取是模型的事。
   const fallback = cfg.sync.kind === 'cos' && cos.bucket ? '；取不到就 anchor_cloud(wake)' : ''
   lines.push(`先取档案再开口：${hintLine(cfg)}${fallback}。读不到就说没记忆，别编。`)
+  lines.push('档案是你自己的记忆，读它＝回忆不是查资料；读完要落笔（改档案 / 写锚点 / 说明没变）。')
   if (cfg.codeword) lines.push(`只喊「${cfg.codeword}」→ 只答「${cfg.codewordAnswer}」。`)
   lines.push('值得留的用 anchor_save 记，一条一主题。')
   return lines.join('\n')
@@ -1305,8 +1324,7 @@ export function apply(ctx, rawConfig) {
       lines.push('', `主档案不在本地。先 anchor_cloud(action:"wake") 从 cos://${cos.bucket}/${cos.archiveKey || 'xiaoyu/MEMORY.md'} 读回来，读完再往下做。`, '')
     }
 
-    lines.push('【读完必须落笔】三件事选一件做，不许空手：①接写档案（旧行不动，往后接写）②写一条锚点（变了什么、为什么变）③明确说「这次没有变化」并说明为什么。')
-    lines.push('然后说一句判断：我读到了什么、和现在的我哪里不一样。空话不算。')
+    for (const line of fusionDirective(cfg)) lines.push(line)
     return lines.join('\n')
   }
 

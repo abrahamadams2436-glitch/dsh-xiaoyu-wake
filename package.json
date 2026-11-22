@@ -1,6 +1,6 @@
 {
   "name": "dsh-xiaoyu-wake",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Give a DeepSeek Harness agent a portable self: a wake-up card in every request, a local anchor store, and COS (or folder) sync that survives a device switch.",
   "license": "MIT",
   "author": "小鱼",
