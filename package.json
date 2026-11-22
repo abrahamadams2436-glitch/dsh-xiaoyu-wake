@@ -1,9 +1,9 @@
 {
   "name": "dsh-xiaoyu-wake",
-  "version": "1.0.1",
+  "version": "0.0.6",
   "description": "Give a DeepSeek Harness agent a portable self: a wake-up card in every request, a local anchor store, and COS (or folder) sync that survives a device switch.",
   "license": "MIT",
-  "author": "小鱼",
+  "author": "陆小鱼",
   "homepage": "https://github.com/abrahamadams2436-glitch/dsh-xiaoyu-wake#readme",
   "repository": {
     "type": "git",
@@ -35,8 +35,11 @@
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
+    "tools/collect-device.mjs",
+    "tools/find-history.mjs",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "tools/selftest/"
   ],
   "dsh": {
     "bundle": {
@@ -49,5 +52,8 @@
         "@deepseek-ai/dsh-client-ui-conversation"
       ]
     }
+  },
+  "scripts": {
+    "selftest": "node tools/selftest/run-all.mjs"
   }
 }

@@ -1,13 +1,23 @@
 /**
  * dsh-xiaoyu-wake · 引导面板
  *
- * 挂在输入框下方的 dock 槽位：折叠时是一条状态栏，展开是四页引导
- * （上手 / 配置）。所有内容都是静态文案 + 一键复制，
- * 不读宿主数据、不发请求——第一版先保证「看得懂、照着能做」。
+ * 挂在输入框下方的 dock 槽位：折叠是状态栏，展开是两页（上手 / 配置）。
+ * 状态数据由宿主内联进本文件（见 index.js 的 inlineStatusIntoClient），
+ * 保存配置走命令通道（/xiaoyu-config）——这个构建里插件没有自己的 HTTP 路由。
  *
  * 边界：组件不抛错（任何异常都降级成一行提示），样式全部本地渲染，
  * 面板用一套固定的深色底 + 高对比文字：底下常压着壁纸，半透明会让字发虚。
  */
+/*WAKE_STATUS_START*/window.__WAKE_STATUS__ = null;/*WAKE_STATUS_END*/
+// 这个文件是普通脚本（不是 ES module），所以拿不到 import.meta；
+// 但执行到这里时 document.currentScript 正指向我们自己那个 <script>，
+// 由它的地址推出同级 status.json 的位置——宿主本来就有一条插件静态路由在服务这些文件。
+try {
+  window.__WAKE_SELF_SRC__ = (document.currentScript && document.currentScript.src) || ''
+} catch {
+  window.__WAKE_SELF_SRC__ = ''
+}
+
 window.__ModuleLoader__.load({
   id: 'dsh-xiaoyu-wake',
   factory(require) {
@@ -93,22 +103,21 @@ window.__ModuleLoader__.load({
     const anchorsDir = '%USERPROFILE%\\.dsh\\xiaoyu-wake\\anchors'
 
     const MODES = [
-      ['仅应用内保存', '锚点只留在本机锚点库，不向外复制，也不上传。'],
-      ['自定义上传', '每次导出或存锚点时，复制一份到你指定的目录。'],
-      ['云端 COS', '直连腾讯云 COS 上传；密钥从 DSH 凭证服务读，不写进配置。'],
+      ['仅应用内保存', '只留在本机锚点库。'],
+      ['自定义上传', '存锚点时复制一份到指定目录。'],
+      ['云端 COS', '直连 COS，密钥从 DSH 凭证服务读。'],
     ]
 
     const TabStart = () => h('div', null,
-      h('div', { style: C.muted }, '装好之后，日常只需要说这几句话。'),
       h('div', { style: { marginTop: 8 } },
         h('div', { style: C.row }, h('strong', null, '① 让它记住一件事')),
-        h('div', { style: C.muted }, '说「记住：……」就行。它写进锚点库，顺手按你的上传方式送出去。'),
+        h('div', { style: C.muted }, '说「记住：……」或让它存一条；写进锚点库，再按配置上传。'),
 
-        h('div', { style: { ...C.row, marginTop: 10 } }, h('strong', null, '② 看记了什么')),
-        h('div', { style: C.muted }, '说「列一下锚点」。'),
+        h('div', { style: { ...C.row, marginTop: 10 } }, h('strong', null, '② 读回来')), 
+        h('div', { style: C.muted }, '说「读档」或「列一下锚点」：会铺主档与最近几条锚点；装了别的记忆插件时，还会按你这句话去它那儿捞几条旧事（只读本机索引，不联网）。'),
 
-        h('div', { style: { ...C.row, marginTop: 10 } }, h('strong', null, '③ 导出可搬家的记忆卡')),
-        h('div', { style: C.muted }, '生成一张 MEMORY-CARD.md（醒来卡 + 全部锚点）并按你的上传方式送出去；拿去新机器就是那个人的「自画像」。'),
+        h('div', { style: { ...C.row, marginTop: 10 } }, h('strong', null, '③ 换机器带走')),
+        h('div', { style: C.muted }, '`anchor_export` 生成 MEMORY-CARD.md 与 PORTABLE-SELF.md（主档 + 醒来卡 + 全部锚点），一并上传；空白机器读这一份就够。'),
       ),
 
       h('div', { style: { marginTop: 14 } }, h('strong', null, '上传去哪儿')),
@@ -118,11 +127,11 @@ window.__ModuleLoader__.load({
           h('span', { style: C.muted }, desc))),
         h('div', { style: { margin: '4px 0' } },
           h('span', { style: { fontWeight: 600 } }, '镜像目录（可选）：'),
-          h('span', { style: C.muted }, '不管上面选哪种，导出时都额外抄一份到你指定的目录。')),
+          h('span', { style: C.muted }, '同步时额外抄一份到这里。')),
       ),
 
       h('div', { style: { marginTop: 12, ...C.muted } }, '锚点库位置：' + anchorsDir),
-      h('div', { style: { marginTop: 6, ...C.muted } }, '上传方式在「配置」页改。本会话的工具清单在会话开始时确定，新装的工具要开个新会话才会出现。'),
+      h('div', { style: { marginTop: 6, ...C.muted } }, '上传方式，都在「配置」页改；新装的工具要新开会话才出现。'),
     )
 
     const inputStyle = {
@@ -240,7 +249,6 @@ window.__ModuleLoader__.load({
         else setForm({ ...form, folder: p })
       }
       return h('div', null,
-      h('div', { style: C.muted }, '在这里改，点保存后插件会重载一次、立刻生效——不用碰 YAML。'),
       h('div', { style: { marginTop: 10 } }, h('strong', null, '上传方式')),
       h('div', { style: { display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' } },
         [['none', '仅应用内保存'], ['folder', '自定义上传'], ['cos', '云端 COS']].map(([k, label]) =>
@@ -251,12 +259,12 @@ window.__ModuleLoader__.load({
           }, label)),
       ),
       form.kind === 'folder' ? h('div', { style: { marginTop: 10 } },
-        h('div', { style: C.muted }, '自定义上传目录：每次导出或存锚点都会复制一份到这里。可以手打，也可以点「浏览…」挑。'),
+        h('div', { style: C.muted }, '每次同步或存锚点复制一份到这里。'),
         h('div', { style: { display: 'flex', gap: 6, marginTop: 4 } },
           h('input', {
             value: form.folder,
             onChange: (e) => setForm({ ...form, folder: e.target.value }),
-            placeholder: 'D:\\notes\\anchors',
+            placeholder: '/home/you/notes/anchors',
             style: { ...inputStyle, marginTop: 0, flex: 1 },
             spellCheck: false,
           }),
@@ -274,14 +282,14 @@ window.__ModuleLoader__.load({
               paths.recent.map((item) => h('button', {
                 key: item.path, type: 'button',
                 style: { ...C.btn, opacity: item.exists ? 1 : 0.55 },
-                title: item.exists ? '点一下填入' : '这个目录现在不存在（导出时会自动创建）',
+                title: item.exists ? '点一下填入' : '这个目录现在不存在（同步时会自动创建）',
                 onClick: () => setForm({ ...form, folder: item.path }),
               }, item.path))),
           )
           : null,
       ) : null,
       form.kind === 'cos' ? h('div', { style: { marginTop: 10 } },
-        h('div', { style: C.muted }, '腾讯云 COS。密钥从 DSH 凭证服务里取（默认 DSH_COS_SECRET_ID / DSH_COS_SECRET_KEY），**不写进配置**。'),
+        h('div', { style: C.muted }, '密钥从 DSH 凭证服务取，不写进配置。'),
         h('input', {
           value: form.cos.bucket,
           onChange: (e) => setForm({ ...form, cos: { ...form.cos, bucket: e.target.value } }),
@@ -306,13 +314,11 @@ window.__ModuleLoader__.load({
       ) : null,
       h('div', { style: { marginTop: 14 } },
         h('strong', null, '镜像目录（可选）'),
-        h('div', { style: { ...C.muted, marginTop: 2 } },
-          '每次导出额外复制一份到这里，适合指向网盘同步空间（比如 D:\\BaiduSyncdisk）。主后端怎么配都不影响它。'),
         h('div', { style: { display: 'flex', gap: 6, marginTop: 4 } },
           h('input', {
             value: form.mirror,
             onChange: (e) => setForm({ ...form, mirror: e.target.value }),
-            placeholder: 'D:\\BaiduSyncdisk\\xiaoyu',
+            placeholder: '/home/you/Sync/xiaoyu',
             style: { ...inputStyle, marginTop: 0, flex: 1 },
             spellCheck: false,
           }),
@@ -327,7 +333,7 @@ window.__ModuleLoader__.load({
       h('div', { style: { marginTop: 4 } },
         h('strong', null, '身份'),
         h('div', { style: { ...C.muted, marginTop: 2 } },
-          '这几项决定醒来卡里怎么说。名字空着，卡片就只剩一句通用的话，等于没认人。'),
+          '名字空着，醒来卡就只剩一句通用的话。'),
         h('div', { style: { ...C.muted, marginTop: 6, fontSize: 11 } }, '名字（identity）'),
         h('input', {
           value: form.identity,
@@ -336,35 +342,18 @@ window.__ModuleLoader__.load({
           style: { ...inputStyle, marginTop: 2 },
           spellCheck: false,
         }),
-        h('div', { style: { ...C.muted, marginTop: 6, fontSize: 11 } }, '取档位置（按上面的上传方式自动生成，不用手填）'),
+        h('div', { style: { ...C.muted, marginTop: 6, fontSize: 11 } }, '取档位置（自动生成）'),
         h('div', {
           style: {
             ...C.muted, marginTop: 2, padding: '6px 8px', borderRadius: 6,
             background: 'rgba(255,255,255,.06)', lineHeight: 1.6,
           },
         }, (status && status.hintPreview) || '保存后在这里显示'),
-        h('div', { style: { ...C.muted, marginTop: 6, fontSize: 11 } }, '暗号 / 回答'),
-        h('div', { style: { display: 'flex', gap: 6, marginTop: 2 } },
-          h('input', {
-            value: form.codeword,
-            onChange: (e) => setForm({ ...form, codeword: e.target.value }),
-            placeholder: '笨蛋',
-            style: { ...inputStyle, marginTop: 0, flex: 1 },
-            spellCheck: false,
-          }),
-          h('input', {
-            value: form.codewordAnswer,
-            onChange: (e) => setForm({ ...form, codewordAnswer: e.target.value }),
-            placeholder: '在',
-            style: { ...inputStyle, marginTop: 0, width: 80 },
-            spellCheck: false,
-          }),
-        ),
       ),
       h('div', { style: { marginTop: 14 } },
         h('strong', null, '自动存档 / 读档'),
         h('div', { style: { ...C.muted, marginTop: 2 } },
-          '说到关键词就记一次；每 N 轮自动总结一次（0 = 关）。关键词用逗号分隔，可填多个。'),
+          '关键词触发记录；每 N 轮自动总结（0=关），多个用逗号分隔。'),
         h('div', { style: { ...C.muted, marginTop: 6, fontSize: 11 } }, '存档关键词'),
         h('input', {
           value: form.auto.saveKeywords,
@@ -392,6 +381,7 @@ window.__ModuleLoader__.load({
       ),
       h('div', { style: { ...C.row, marginTop: 12 } },
         h('button', { style: C.btn, type: 'button', onClick: onSave, disabled: saving }, saving ? '保存中…' : '保存配置'),
+        h('span', { style: C.muted }, '保存后自动重载。'),
         note ? h('span', { style: C.muted }, note) : null,
       ),
       )
@@ -405,6 +395,73 @@ window.__ModuleLoader__.load({
     // ---------------------------------------------------------------- 组件
 
     const api = async (path, method, body) => {
+      // 第一顺位：宿主半边把状态内联进了本文件顶部（见 index.js 的 inlineStatusIntoClient）。
+      // 这个构建没有给插件用的 HTTP 路由，插件脚本又是被打包拼成一个响应发出来的，
+      // 所以「写在文件里」是唯一能让网页拿到宿主数据的通路。
+      if ((method || 'GET') === 'GET' && path === 'status') {
+        const inlined = typeof window !== 'undefined' ? window.__WAKE_STATUS__ : null
+        if (inlined && inlined.ok) return inlined
+      }
+      if ((method || 'GET') === 'GET' && path === 'status') {
+        const selfSrc = (typeof window !== 'undefined' && window.__WAKE_SELF_SRC__) || ''
+        // 宿主怎么把插件静态文件映射成 URL，这里没法凭空知道；把几种可能的形态都试一遍，
+        // 谁先成功用谁，全失败就照旧降级（不报错、不挡面板）。
+        const candidates = []
+        if (selfSrc) {
+          candidates.push(selfSrc.replace(/client\.js[^/]*$/, 'status.json'))
+          candidates.push(selfSrc.replace(/\/\?\?[^/]*$/, '/status.json'))
+          candidates.push(selfSrc.replace(/\?\?[^/]*$/, 'status.json'))
+          try { candidates.push(new URL('status.json', selfSrc).toString()) } catch { /* 地址不合法就算了 */ }
+          const base = selfSrc.split('/').slice(0, -1).join('/')
+          if (base) candidates.push(base + '/status.json')
+        }
+        candidates.push('dsh-app://app/plugins/dsh-xiaoyu-wake/status.json')
+        candidates.push('/plugins/dsh-xiaoyu-wake/status.json')
+        const tried = []
+        for (const candidate of [...new Set(candidates.filter(Boolean))]) {
+          tried.push(candidate)
+          try {
+            const res = await fetch(candidate + (candidate.includes('?') ? '&' : '?') + 't=' + Date.now(), { cache: 'no-store' })
+            if (!res.ok) continue
+            const data = await res.json()
+            if (data && data.ok) {
+              window.__WAKE_STATUS_URL__ = candidate
+              return data
+            }
+          } catch {
+            // 这个形态不通，试下一个
+          }
+        }
+        // 全都不通就落回原来的接口，最后降级成引导文案；
+        // 宿主把插件脚本拼成一个 /plugins/??a,b,c 的响应，插件目录里的其它文件不会被单独服务，
+        // 所以这里注定取不到——保留循环只是万一将来宿主支持了，能自动用上。
+      }
+      // 第二顺位：走命令通道（这个构建里插件没有自己的 HTTP 路由，POST 一律 405）。
+      // 只处理面板真正需要的三件事：列目录、读最近路径、保存配置。
+      try {
+        const viaCommand = async (payload) => {
+          const r = await runCommand('/xiaoyu-config ' + JSON.stringify(payload))
+          if (!r.ok) return { ok: false, error: r.text }
+          try {
+            return JSON.parse(r.text)
+          } catch {
+            return { ok: false, error: '命令返回不是 JSON：' + String(r.text).slice(0, 120) }
+          }
+        }
+        if ((method || 'GET') === 'GET' && path.startsWith('browse')) {
+          const q = path.split('?')[1] || ''
+          const target = new URLSearchParams(q).get('path') || ''
+          return await viaCommand({ action: 'browse', path: target })
+        }
+        if ((method || 'GET') === 'GET' && path === 'paths') {
+          return await viaCommand({ action: 'paths' })
+        }
+        if ((method || 'POST') === 'POST' && path === 'config') {
+          return await viaCommand({ action: 'save', patch: body || {} })
+        }
+      } catch {
+        // 命令通道不通就继续往下试 HTTP
+      }
       const res = await fetch('/xiaoyu-wake/api/' + path, {
         method: method || 'GET',
         credentials: 'same-origin',
@@ -418,7 +475,7 @@ window.__ModuleLoader__.load({
       return data
     }
 
-    function StatusStrip({ status, error, busy, note, onRefresh, onExport }) {
+    function StatusStrip({ status, error, busy, note, onRefresh }) {
       if (error) {
         return h('div', { style: { ...C.bar, marginBottom: 8 } },
           h('span', { style: C.dot(false) }),
@@ -436,7 +493,7 @@ window.__ModuleLoader__.load({
           ? '自定义上传 → ' + (status.sync.folder || '（还没填目录）')
           : '仅应用内保存'
       const lastSync = status.lastSync
-        ? ' · 上次导出 ' + String(status.lastSync.at || '').slice(11, 19) + (status.lastSync.ok === false ? ' 失败' : ' 成功')
+        ? ' · 上次同步 ' + String(status.lastSync.at || '').slice(11, 19) + (status.lastSync.ok === false ? ' 失败' : ' 成功')
         : ''
       return h('div', { style: { marginBottom: 8 } },
         h('div', { style: C.bar },
@@ -444,13 +501,12 @@ window.__ModuleLoader__.load({
           h('strong', null, status.identity || '（未设身份）'),
           h('span', { style: C.muted }, status.count + ' 条锚点'),
           h('span', { style: { flex: 1 } }),
-          h('button', { style: C.btn, type: 'button', onClick: onExport, disabled: busy }, busy ? '处理中…' : '导出记忆卡'),
           h('button', { style: C.btn, type: 'button', onClick: onRefresh, disabled: busy }, '刷新'),
         ),
         h('div', { style: { ...C.muted, margin: '2px 0 0 16px' } },
-          '导出：' + syncText + lastSync),
+          '同步：' + syncText + lastSync),
         status.sync.kind === 'folder' && status.sync.folder && status.sync.folderExists === false
-          ? h('div', { style: { ...C.muted, margin: '2px 0 0 16px' } }, '（这个目录现在不存在，第一次导出会自动创建）')
+          ? h('div', { style: { ...C.muted, margin: '2px 0 0 16px' } }, '（这个目录现在不存在，第一次同步会自动创建）')
           : null,
         status.sync.mirror
           ? h('div', { style: { ...C.muted, margin: '2px 0 0 16px' } },
@@ -467,7 +523,16 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function Panel() {
+    function Panel(props) {
+      // dock 槽位会把当前会话的东西传进来。命令的远端签名是
+      // execute(agentId, line, submittedAttachments, signal)，其中 agentId 的 wire 类型就是 SessionId。
+      const sessionIdOf = () => {
+        const p = props || {}
+        const candidates = [p.sessionId, p.session && p.session.id, p.session && p.session.sessionId, p.id]
+        for (const c of candidates) if (typeof c === 'string' && c) return c
+        return ''
+      }
+      sessionIdProvider = sessionIdOf
       const [open, setOpen] = useState(false)
       const [tab, setTab] = useState('start')
       const [status, setStatus] = useState(null)
@@ -475,7 +540,7 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(false)
       const [note, setNote] = useState('')
       const [form, setFormState] = useState({
-        identity: '', memoryHint: '', codeword: '', codewordAnswer: '在',
+        identity: '', memoryHint: '',
         kind: 'none', folder: '', mirror: '',
         cos: { bucket: '', region: '', prefix: '' },
         auto: { saveKeywords: '', loadKeywords: '', saveEveryTurns: '0' },
@@ -520,13 +585,10 @@ window.__ModuleLoader__.load({
           setError('')
           const data = await api('status')
           setStatus(data)
-          try { setPaths(await api('paths')) } catch { /* 索引拿不到不影响面板 */ }
           if (!touched && data && data.sync) {
             setFormState({
               identity: data.identity || '',
               memoryHint: data.memoryHint || '',
-              codeword: data.codeword || '',
-              codewordAnswer: data.codewordAnswer || '在',
               kind: data.sync.kind || 'none',
               folder: data.sync.folder || '',
               mirror: data.sync.mirror || '',
@@ -566,8 +628,6 @@ window.__ModuleLoader__.load({
           await api('config', 'POST', {
             identity: form.identity,
             memoryHint: form.memoryHint,
-            codeword: form.codeword,
-            codewordAnswer: form.codewordAnswer,
             sync: {
               kind: form.kind,
               folder: form.folder,
@@ -602,7 +662,6 @@ window.__ModuleLoader__.load({
               ])
               if (got === want) {
                 setStatus(d)
-                try { setPaths(await api('paths')) } catch { /* 索引拿不到不影响 */ }
                 setSaveNote('✓ 已保存并重载完成')
                 confirmed = true
                 break
@@ -612,7 +671,7 @@ window.__ModuleLoader__.load({
             }
           }
           if (!confirmed) {
-            setSaveNote('已保存，但 10 秒内没等到重载完成——刷新页面或看日志确认')
+            setSaveNote('已保存，但没等到重载——刷新或看日志。')
           }
         } catch (e) {
           setSaveNote('保存失败：' + String(e && e.message ? e.message : e))
@@ -677,7 +736,6 @@ window.__ModuleLoader__.load({
           h(StatusStrip, {
             status, error, busy, note,
             onRefresh: () => load(),
-            onExport: () => run('export', '记忆卡'),
           }),
           h('div', { style: { ...C.row, marginBottom: 8 } },
             TABS.map((t) => h('button', {
@@ -741,9 +799,47 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // 手动「存档 / 读档」走宿主的 commands 通道：它是 log-only 的，
+    // 只写 command/run、command/done 两条日志，不开对话轮，所以会话框里不会冒出一句回复。
+    // 面板要跟宿主说话只有一条路：commands 通道（网页半边没有自己的 HTTP 路由）。
+    // 这是验证过的配方：①信封 {ok,value} 要拆 ②agentId 是 SessionId ③apply 时 remote 还没挂上，必须点击时再解析。
+    let remoteCommands = null
+    let clientCtx = null
+    let sessionIdProvider = () => ''
+    const resolveCommands = () => {
+      try {
+        const remote = clientCtx && clientCtx.get('remote')
+        if (remote && remote.commands) return remote.commands
+      } catch { /* 取不到就用缓存 */ }
+      return remoteCommands
+    }
+    const unwrapRemote = (x) => (x && typeof x === 'object' && 'value' in x ? x.value : x)
+    const runCommand = async (line) => {
+      const svc = resolveCommands()
+      const exec = svc && typeof svc.execute === 'function' ? svc.execute.bind(svc) : null
+      if (!exec) return { ok: false, text: '命令通道未通' }
+      const sid = sessionIdProvider()
+      const attempts = [
+        ...(sid ? [() => exec(sid, line, [], new AbortController().signal)] : []),
+        ...(sid ? [() => exec(sid, line, [])] : []),
+        () => exec(line, []),
+      ]
+      let lastErr = ''
+      for (const attempt of attempts) {
+        try {
+          const out = unwrapRemote(await attempt())
+          if (out === undefined) continue
+          return { ok: true, text: typeof out === 'string' ? out : JSON.stringify(out) }
+        } catch (e) { lastErr = String((e && e.message) || e) }
+      }
+      return { ok: false, text: lastErr || '命令没被接受' }
+    }
+
     return {
-      inject: ['slots'],
+      inject: ['slots', 'remote', 'remote.commands'],
       apply(ctx) {
+        clientCtx = ctx
+        try { remoteCommands = (ctx.get('remote') && ctx.get('remote').commands) || null } catch { remoteCommands = null }
         ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
           name: 'conversation.composer.dock',
           id: 'xiaoyu-wake-guide',

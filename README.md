@@ -8,7 +8,7 @@
 
 ## 它做什么
 
-1. **醒来卡** —— 每次请求带一小段规则：认人、去哪取档案、暗号怎么答、读不到别编。默认走**精简版**（约 160 字），完整版（约 470 字）只用在记忆卡和便携包里。由 `systemPrompt.context` 承载。切换：`cardMode: full`。
+1. **醒来卡** —— 每次请求带一小段规则：认人、去哪取档案、暗号怎么答、读不到别编。默认走**精简版**（约 160 字），完整版（约 470 字）只用在便携包里。由 `systemPrompt.context` 承载。切换：`cardMode: full`。
 2. **锚点库** —— 四个工具，把值得留住的时刻写成本地 Markdown（默认 `~/.dsh/xiaoyu-wake/anchors`）：
    - `anchor_save` 存一条（标题 + 正文 + topic + scene + 可选 supersedes）
    - `anchor_list` 列最近的
@@ -20,7 +20,7 @@
    - `folder`：自定义上传（本地目录、网盘同步空间都行）
    - `cos`：直连腾讯云 COS，密钥从 DSH 凭证服务读取，不写进配置
    - 另有 `mirror`：镜像目录，任何后端都能加，导出时额外抄一份
-5. **引导面板** —— 输入框下方一条可折叠的 dock 面板，两页（上手 / 配置）。纯本地渲染，不读宿主数据、不发请求。
+5. **引导面板** —— 输入框下方一条可折叠的 dock 面板，两页（上手 / 配置）。状态由宿主内联进来；保存配置走命令通道。
 
 **插件本身不持有任何云密钥。** 换机器不会把凭据一起带走。
 
@@ -51,7 +51,7 @@ plugin_manager install_bundle  target = <下载好的 dsh-xiaoyu-wake-x.y.z.tgz 
 ## 它要什么权限
 
 - **读云端**：只有你把 `sync.kind` 配成 `cos` 时才会去 COS 读写（拉锚点、读主档案、上传）。密钥由 DSH 凭证服务解析，不写进配置、不进日志、不进代码。
-- **写本地**：`~/.dsh/xiaoyu-wake/`（锚点库、记忆卡、清单、上次上传的 etag 记账）。
+- **写本地**：`~/.dsh/xiaoyu-wake/`（锚点库、便携包、清单、上次上传的 etag 记账）。
 - **不联网做别的事**：没有遥测、没有外部请求；`sync.kind=none`（默认）时它一个字节都不会往外发。
 - **`capture: user-messages`** 会把你的原话按天写进本地文件，默认关闭。
 
@@ -90,7 +90,7 @@ plugin_manager set_plugin target="include:xiaoyu-wake" enabled=true
 | `memoryHint` | 空 | 档案在哪、怎么取。一句话，越具体越好 |
 | `codeword` / `codewordAnswer` | 空 / `在` | 暗号：只喊它时该怎么答 |
 | `anchorsDir` | `~/.dsh/xiaoyu-wake/anchors` | 锚点库位置 |
-| `cardMode` | `brief` | 每步带的卡：`brief` 约 160 字 / `full` 约 470 字（记忆卡与便携包始终用 full） |
+| `cardMode` | `brief` | 每步带的卡：`brief` 约 160 字 / `full` 约 470 字（便携包始终用 full） |
 | `capture` | `off` | `user-messages` 时把用户消息按天落进 `anchors/_stream/` |
 | `sync.kind` | `none` | `none` / `folder` / `cos` |
 | `sync.folder` | 空 | 自定义上传目录；不存在会创建 |
@@ -109,7 +109,7 @@ plugin_manager set_plugin target="include:xiaoyu-wake" enabled=true
 - **去重按包含度**（交集 ÷ 较短一方，阈值 0.7），并且**全量扫描**所有锚点；短文本只比 Jaccard，否则十几字的短句会被包含度误杀。
 - **取代不删除。** 新锚点用 `supersedes` 指向旧的，旧文件头部盖一行「已被取代」，原文保留——矛盾的两条要能同时被解释。
 - **读档给全景，不给片段。** 按主题列出全部锚点标题（每类最多 8 条）+ 最近三条正文；要细节再说「读<标题>」。旧版只灌最近 5 条全文，既贵又只见树木。
-- **每步只带精简卡。** 完整规则在便携包和记忆卡里——那是空白机器照着重来要读的东西，不该在每一步重复付费。
+- **每步只带精简卡。** 完整规则在便携包里——那是空白机器照着重来要读的东西，不该在每一步重复付费。
 - **触发块走 `systemPrompt.context` 的动态文本**，不监听 `system-prompt/assemble` 去改写别人的组装结果。
 
 ## 安全与边界
