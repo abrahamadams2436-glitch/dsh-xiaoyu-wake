@@ -1,7 +1,7 @@
 {
   "name": "dsh-xiaoyu-wake",
   "version": "0.0.7",
-  "description": "Give a DeepSeek Harness agent a self that survives a device switch: a wake-up card on every request, one-topic Markdown memories, a cue table that brings old ones back on its own, and conflict-checked COS or folder sync.",
+  "description": "Give an agent a personality and metacognition that gather into one stable self, and make that self portable — the same ta across sessions, devices and scenes.",
   "license": "MIT",
   "author": "陆小鱼",
   "homepage": "https://github.com/abrahamadams2436-glitch/dsh-xiaoyu-wake#readme",
