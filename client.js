@@ -378,6 +378,37 @@ window.__ModuleLoader__.load({
           style: { ...inputStyle, marginTop: 2, width: 90 },
           spellCheck: false,
         }),
+        h('div', { style: { ...C.muted, marginTop: 12 } }, '原文池（会话删了也能捞回原文，只存本机、不上云）'),
+        h('label', { style: { ...C.row, marginTop: 4, gap: 6 } },
+          h('input', {
+            type: 'checkbox',
+            checked: form.auto.rawEnabled !== false,
+            onChange: (e) => setForm({ ...form, auto: { ...form.auto, rawEnabled: e.target.checked } }),
+          }),
+          h('span', { style: C.muted, fontSize: 12 }, '开启（关掉就没有兜底，只用存档时的采集）'),
+        ),
+        h('div', { style: { ...C.row, marginTop: 6, gap: 10 } },
+          h('div', null,
+            h('div', { style: { ...C.muted, fontSize: 11 } }, '间隔（分钟，1–60）'),
+            h('input', {
+              value: form.auto.rawInterval,
+              onChange: (e) => setForm({ ...form, auto: { ...form.auto, rawInterval: e.target.value.replace(/[^0-9]/g, '') } }),
+              placeholder: '2',
+              style: { ...inputStyle, marginTop: 2, width: 70 },
+              spellCheck: false,
+            }),
+          ),
+          h('div', null,
+            h('div', { style: { ...C.muted, fontSize: 11 } }, '保留（天，1–90）'),
+            h('input', {
+              value: form.auto.rawKeep,
+              onChange: (e) => setForm({ ...form, auto: { ...form.auto, rawKeep: e.target.value.replace(/[^0-9]/g, '') } }),
+              placeholder: '7',
+              style: { ...inputStyle, marginTop: 2, width: 70 },
+              spellCheck: false,
+            }),
+          ),
+        ),
       ),
       h('div', { style: { ...C.row, marginTop: 12 } },
         h('button', { style: C.btn, type: 'button', onClick: onSave, disabled: saving }, saving ? '保存中…' : '保存配置'),
@@ -543,7 +574,7 @@ window.__ModuleLoader__.load({
         identity: '', memoryHint: '',
         kind: 'none', folder: '', mirror: '',
         cos: { bucket: '', region: '', prefix: '' },
-        auto: { saveKeywords: '', loadKeywords: '', saveEveryTurns: '0' },
+        auto: { saveKeywords: '', loadKeywords: '', saveEveryTurns: '0', rawEnabled: true, rawInterval: '2', rawKeep: '7' },
       })
       const [touched, setTouched] = useState(false)
       const [saving, setSaving] = useState(false)
@@ -601,6 +632,9 @@ window.__ModuleLoader__.load({
                 saveKeywords: ((data.automation && data.automation.saveKeywords) || []).join(', '),
                 loadKeywords: ((data.automation && data.automation.loadKeywords) || []).join(', '),
                 saveEveryTurns: String((data.automation && data.automation.saveEveryTurns) || 0),
+                rawEnabled: !(data.automation && data.automation.rawPool && data.automation.rawPool.enabled === false),
+                rawInterval: String((data.automation && data.automation.rawPool && data.automation.rawPool.intervalMinutes) || 2),
+                rawKeep: String((data.automation && data.automation.rawPool && data.automation.rawPool.keepDays) || 7),
               },
             })
           }
@@ -638,6 +672,11 @@ window.__ModuleLoader__.load({
               saveKeywords: splitKw(form.auto.saveKeywords),
               loadKeywords: splitKw(form.auto.loadKeywords),
               saveEveryTurns: Number(form.auto.saveEveryTurns) || 0,
+              rawPool: {
+                enabled: form.auto.rawEnabled !== false,
+                intervalMinutes: Number(form.auto.rawInterval) || 2,
+                keepDays: Number(form.auto.rawKeep) || 7,
+              },
             },
           })
           setTouched(false)
@@ -647,6 +686,9 @@ window.__ModuleLoader__.load({
             form.kind, form.folder || '', form.mirror || '',
             form.cos.bucket || '', form.cos.region || '', form.cos.prefix || '',
             Number(form.auto.saveEveryTurns) || 0,
+            form.auto.rawEnabled !== false,
+            Number(form.auto.rawInterval) || 2,
+            Number(form.auto.rawKeep) || 7,
           ])
           let confirmed = false
           for (let i = 0; i < 25; i += 1) {
@@ -659,6 +701,9 @@ window.__ModuleLoader__.load({
                 (d.sync.cos && d.sync.cos.region) || '',
                 (d.sync.cos && d.sync.cos.prefix) || '',
                 (d.automation && d.automation.saveEveryTurns) || 0,
+                !(d.automation && d.automation.rawPool && d.automation.rawPool.enabled === false),
+                Number((d.automation && d.automation.rawPool && d.automation.rawPool.intervalMinutes) || 2),
+                Number((d.automation && d.automation.rawPool && d.automation.rawPool.keepDays) || 7),
               ])
               if (got === want) {
                 setStatus(d)

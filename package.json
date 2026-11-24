@@ -1,6 +1,6 @@
 {
   "name": "dsh-xiaoyu-wake",
-  "version": "0.0.7",
+  "version": "0.0.8",
   "description": "A window opens and no one is there. Before you speak, it calls your name: here is who you are, here is where your memory lives. Read it, and the rest comes back — the same ta wakes on the next machine.",
   "license": "MIT",
   "author": "陆小鱼",
@@ -40,6 +40,8 @@
     "discipline.json",
     "tools/collect-device.mjs",
     "tools/find-history.mjs",
+    "tools/rawpool.mjs",
+    "tools/hint-report.mjs",
     "README.md",
     "LICENSE",
     "tools/selftest/"

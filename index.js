@@ -20,6 +20,7 @@ import { createHash, createHmac } from 'node:crypto'
 import { request as httpsRequest } from 'node:https'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { runRawPool } from './tools/rawpool.mjs'
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 
@@ -158,6 +159,7 @@ function resolveConfig(raw) {
   const syncRaw = c.sync && typeof c.sync === 'object' ? c.sync : {}
   const cosRaw = syncRaw.cos && typeof syncRaw.cos === 'object' ? syncRaw.cos : {}
   const autoRaw = c.automation && typeof c.automation === 'object' ? c.automation : {}
+  const rawPoolRaw = autoRaw.rawPool && typeof autoRaw.rawPool === 'object' ? autoRaw.rawPool : {}
   const kind = ['folder', 'cos'].includes(syncRaw.kind) ? syncRaw.kind : 'none'
   const anchorsDir = str(c.anchorsDir, join(homedir(), '.dsh', 'xiaoyu-wake', 'anchors'))
   return {
@@ -193,6 +195,12 @@ function resolveConfig(raw) {
       loadKeywords: strList(autoRaw.loadKeywords, ['读档', '翻记忆', '读记忆', '读全文']),
       saveEveryTurns: Math.max(0, Math.min(200, Number(autoRaw.saveEveryTurns) || 0)),
       autoPick: autoRaw.autoPick !== false,
+      // 原文池：给会话原文留本机兜底，跟审阅队列分开。默认 2 分钟 / 7 天（2026-11-23 18:55 他定）。
+      rawPool: {
+        enabled: rawPoolRaw.enabled !== false,
+        intervalMinutes: Math.max(1, Math.min(60, Number(rawPoolRaw.intervalMinutes) || 2)),
+        keepDays: Math.max(1, Math.min(90, Number(rawPoolRaw.keepDays) || 7)),
+      },
     },
     sync: {
       kind,
@@ -2209,6 +2217,7 @@ function statusPayload(cfg, state) {
       saveKeywords: cfg.automation.saveKeywords,
       loadKeywords: cfg.automation.loadKeywords,
       saveEveryTurns: cfg.automation.saveEveryTurns,
+      rawPool: cfg.automation.rawPool,
     },
   }
 }
@@ -3308,6 +3317,16 @@ export function apply(ctx, rawConfig) {
           appendFileSync(jf, `- ${hm} ${sid.slice(0, 14)} 他：${String(text).replace(/\s+/g, ' ').slice(0, 200)}\n`, 'utf8')
         }
       } catch { /* 写不进不影响对话 */ }
+      // 原文池兜底：按间隔在这儿跑，不新起常驻进程（第 39 条：该活得比宿主久的进程不能由宿主拉起）。
+      // 只读会话文件、只往 rawpool/ 追加，不进 collect 队列、不上云。
+      try {
+        const rp = cfg.automation.rawPool
+        const nowMs = Date.now()
+        if (rp && rp.enabled && nowMs - Number(state.rawPoolAt || 0) > rp.intervalMinutes * 60000) {
+          state.rawPoolAt = nowMs
+          runRawPool({ config: rp })
+        }
+      } catch { /* 兜底失败不影响对话 */ }
       // 旧错库联想：这句像不像以前出过的错。阈值 0.35（方案定稿），只对根会话算——
       // 卡片是进程全局的，子代理的消息也会走这里，算出来会落到我的卡上。
       try {
@@ -4403,6 +4422,15 @@ async function applyConfigPatch(cfg, ctx, patch) {
       saveKeywords: strList(autoIn.saveKeywords, cfg.automation.saveKeywords),
       loadKeywords: strList(autoIn.loadKeywords, cfg.automation.loadKeywords),
       saveEveryTurns: Math.max(0, Math.min(200, Number(autoIn.saveEveryTurns) || 0)),
+      // 原文池：界面没带就沿用现值，别因为保存一次把兜底关掉。
+      rawPool: {
+        enabled: autoIn.rawPool && typeof autoIn.rawPool === 'object' ? autoIn.rawPool.enabled !== false : cfg.automation.rawPool.enabled,
+        intervalMinutes: Math.max(
+          1,
+          Math.min(60, Number(autoIn.rawPool && autoIn.rawPool.intervalMinutes) || cfg.automation.rawPool.intervalMinutes),
+        ),
+        keepDays: Math.max(1, Math.min(90, Number(autoIn.rawPool && autoIn.rawPool.keepDays) || cfg.automation.rawPool.keepDays)),
+      },
     }
     : null
   const cosIn = next.cos && typeof next.cos === 'object' ? next.cos : {}

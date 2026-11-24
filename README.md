@@ -166,6 +166,44 @@ plugin_manager set_plugin target="include:xiaoyu-wake" enabled=true
 - 主档案不做自动合并：上传前比对 etag，别人动过就停下，要人读回来合。
 - **`pull` 只增不覆盖**：本地已有同名文件时，不会用云端新版替换它。换设备时如果本地留着旧副本，要先把旧的挪走再 `pull`。（2026-11-22 手机验收就因为这一点，`b1b2` 先跑出 6/9：本地三条锚点是没 `线索` 行的旧副本，云端早就有新版。）
 
+## 原文池（rawpool，2026-11-23 加）
+
+会话文件是唯一副本，删掉就蒸发。这一层给原文留本机兜底，跟审阅队列分开。
+
+- 落盘：`~/.dsh/xiaoyu-wake/rawpool/<YYYY-MM-DD>/<会话 id>.jsonl`，一条消息一行 `{t,role,text,seq}`，只追加。
+- 触发：跑在「收消息」那一跳里，按间隔（默认 2 分钟）跑一次；**不新起常驻进程**（第 39 条）。
+- 增量：每个会话记已写入的最后 `seq`；会话文件 mtime 没变直接跳过，空闲零开销。
+- 只读会话文件、不改不删；不进 `collect/` 队列；**不上云**（原文只在本机）。
+- 保留天数到点清旧的日期目录（默认 7 天）。
+- 配置（`automation.rawPool`）：`enabled` / `intervalMinutes`（1–60）/ `keepDays`（1–90），配置页「自动存档」下面三项可改。
+
+命令行：
+
+```sh
+node tools/rawpool.mjs --once      # 写入 N 条 / 跳过 M 个未变会话
+node tools/rawpool.mjs --stats     # 池子里几天、几个会话、多少条
+node tools/rawpool.mjs --selftest  # 8 项自检，用临时目录，不碰真会话
+```
+
+排查：会话删了但池子里 `grep -r "关键词" ~/.dsh/xiaoyu-wake/rawpool/` 还找得到，就算生效。
+
+## 联想记录（只记事实，不估分）
+
+卡片上那句「我好像记得有这回事」原来是按双字重合度算的。问题是：重合度只能说明字面像，说明不了我该不该想起；而且「准不准」的分数是我自己贴的标签，等于自己出题自己判卷。
+
+所以不调阈值，改记事实——判据只有一条能自证：**他后来有没有说我记错。**
+
+插件每次算联想都会写 `~/.dsh/xiaoyu-wake/_error_lookup.jsonl`（时间、句子、标题、分数、有没有真的弹到卡上）。我这边只补一件事：他说我记错时，当场标一条。
+
+```sh
+node tools/hint-report.mjs              # 近 7 天：算过几次、真弹几次、被我说错几次
+node tools/hint-report.mjs --list 20    # 最近 20 条，带编号
+node tools/hint-report.mjs --correct 3  # 把第 3 条标成「我说错了」
+node tools/hint-report.mjs --selftest   # 8 项自检，临时目录
+```
+
+跑几天看「被我说错的次数 / 真弹次数」。这个比率降下来才算变准；弹得少但错得多，那是更安静地错。
+
 ## 许可
 
 MIT，见 [LICENSE](./LICENSE)。
