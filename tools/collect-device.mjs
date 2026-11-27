@@ -18,19 +18,17 @@ const OUT = argOf('out', join(homedir(), '.dsh', 'xiaoyu-wake', 'collect'))
 const ROOT = join(homedir(), '.dsh', 'sessions')
 const CLAIM = ['users', 'user', 'assistant']
 
-const OWNER_QQ = '1125896269'
 const pad = (n) => String(n).padStart(2, '0')
 /** 本地时间，别用 UTC——UTC 会让人误判成 8 小时前的事。 */
 function fmtLocal(ms) {
   const d = new Date(ms)
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
-/** QQ 群消息的正文裹着 <user_message qq=.. nickname=..>，要把人和话都剥出来。 */
+/** 消息正文可能裹着渠道自己的标签（形如 `<user_message ...>`）。
+ *  只剥标签、留昵称，不解析号：渠道是谁、对方是谁，不归记忆插件管。 */
 function parseInbound(raw) {
-  const m = /<user_message([^>]*)>/.exec(raw)
-  const attrs = m ? m[1] : ''
-  const qq = (/qq="(\d+)"/.exec(attrs) || [])[1] || ''
-  const nick = (/nickname="([^"]*)"/.exec(attrs) || [])[1] || ''
+  const tag = /<user_message([^>]*)>/.exec(raw)
+  const nick = tag ? ((/nickname="([^"]*)"/.exec(tag[1]) || [])[1] || '') : ''
   let body = raw
     .replace(/<\/?user_message[^>]*>/g, ' ')
     .replace(/\[表情包:[^\]]*\]/g, '[表情]')
@@ -38,7 +36,7 @@ function parseInbound(raw) {
     .replace(/[ \t]+/g, ' ')
     .replace(/^(?:\[[^\]]*\]\s*)+/, '')
     .trim()
-  return { qq, nick, body }
+  return { nick, body }
 }
 
 function textOf(blocks) {
@@ -50,13 +48,56 @@ function textOf(blocks) {
     .trim()
 }
 
+/** 会话文件是「多帧 zstd 拼接」：一段 jsonl 压一帧，然后首尾相接。
+ *  `zstdDecompressSync` 只解第一帧——以前整份喂进去，拿到的只有 session 头，msgs 为空，
+ *  采集器看着成功其实一直空转（2026-11-26 真机抓到）。这里按帧魔数切开逐帧解，坏帧记账不静默。 */
+function decodeZstdFrames(buf) {
+  const MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+  const parts = []
+  let frames = 0
+  let badFrames = 0
+  let start = -1
+  let i = 0
+  for (;;) {
+    const hit = buf.indexOf(MAGIC, i)
+    if (hit < 0) break
+    if (start >= 0) {
+      frames += 1
+      try {
+        parts.push(zstdDecompressSync(buf.subarray(start, hit)).toString('utf8'))
+      } catch {
+        badFrames += 1
+      }
+    }
+    start = hit
+    i = hit + 4
+  }
+  if (start >= 0) {
+    frames += 1
+    try {
+      parts.push(zstdDecompressSync(buf.subarray(start)).toString('utf8'))
+    } catch {
+      badFrames += 1
+    }
+  }
+  return { text: parts.join('\n'), frames, badFrames }
+}
+
 /** 一个会话文件 → 消息数组。解压失败要明说，不许静默给空。 */
 function readSession(path) {
   let raw = ''
+  let frames = 0
+  let badFrames = 0
   try {
-    raw = zstdDecompressSync(readFileSync(path)).toString('utf8')
+    const got = decodeZstdFrames(readFileSync(path))
+    raw = got.text
+    frames = got.frames
+    badFrames = got.badFrames
   } catch (e) {
     return { error: String((e && e.message) || e) }
+  }
+  if (!raw.trim()) {
+    return { error: `解压后没有内容（帧 ${frames}，坏帧 ${badFrames}）` }
   }
   const msgs = []
   let bad = 0
@@ -72,7 +113,6 @@ function readSession(path) {
     const type = String(o.type || '')
     const d = o.data || {}
     if (type === 'user/message') {
-      const src = (d.source && d.source.kind) || ''
       const raw = textOf(d.content)
       if (!raw) continue
       // 系统注入（文件策略、上下文提醒）不是「他说的话」，剥掉。
@@ -81,10 +121,10 @@ function readSession(path) {
       if (cleanedIn.includes('<user_message')) {
         const p = parseInbound(cleanedIn)
         if (!p.body) continue
-        const who = p.qq === OWNER_QQ ? '他' : (p.nick ? `群友·${p.nick}` : '别人')
-        msgs.push({ at: o.time || 0, role: who, text: p.body })
+        // 谁说的不归采集器判断：统一记「用户」，昵称并进正文，读的人自己认。
+        msgs.push({ at: o.time || 0, role: '用户', text: p.nick ? `${p.nick}：${p.body}` : p.body })
       } else {
-        msgs.push({ at: o.time || 0, role: src === 'user' ? '他' : '他', text: raw })
+        msgs.push({ at: o.time || 0, role: '用户', text: cleanedIn })
       }
     } else if (type.startsWith('assistant/')) {
       const text = textOf(d.content || (d.message && d.message.content))

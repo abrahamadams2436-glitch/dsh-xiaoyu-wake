@@ -29,7 +29,7 @@ const ctx = {
 }
 const { apply } = await import(pathToFileURL(join(plug, 'index.js')).href)
 apply(ctx, {
-  identity: '陆小鱼', autoLoadOnFirst: false, cardMode: 'brief',
+  identity: '测试', autoLoadOnFirst: false, cardMode: 'brief',
   anchorsDir, archiveLocal: join(root, 'MEMORY.md'), sync: { kind: 'none' },
   automation: { saveKeywords: [], loadKeywords: [], saveEveryTurns: 0 },
 })

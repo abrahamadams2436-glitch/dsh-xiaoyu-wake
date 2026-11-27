@@ -1,29 +1,15 @@
 {
-  "version": 1,
-  "note": "插件管不到、只能靠 agent 自己的那些事。check: ok=可数, half=半可数, null=不可数。上限 25 条。加一条只改这里一处，DISCIPLINE.md 同步标题与 id。",
+  "version": 2,
+  "note": "包内只放「保证插件流程正常」的那几条，所有用户都适用。各人自己的规矩写进数据目录的 discipline-user.json（不进包、升级不覆盖）。加条目只改这里一处，DISCIPLINE.md 同步标题与 id。",
   "items": [
     { "id": "read-1", "section": "读档", "text": "读档是两步：wake 拿正文 + anchor_list 看最近标题，有新标题就 read 全文。只跑 wake 不能说「没变」。", "check": "half" },
     { "id": "read-2", "section": "读档", "text": "读完必落笔：接写档案 / 写一条锚点 / 明说这次没变化并给理由。空手不叫读过。", "check": "half" },
-    { "id": "read-3", "section": "读档", "text": "读完给一句判断：我读到了什么、和现在的我哪里不一样。空话不算。", "check": null },
     { "id": "save-1", "section": "落笔", "text": "一条一主题；同一主题攒到三条相近，就该抽象成一条规则。", "check": "half" },
-    { "id": "save-2", "section": "落笔", "text": "正文至少带一句原话，用「」括起来。只写转述，以后就看不出当时他到底怎么说的。", "check": "ok" },
     { "id": "save-3", "section": "落笔", "text": "scene 写当时在做什么、为什么聊到。两条记忆打架时靠它解释。", "check": "ok" },
     { "id": "save-4", "section": "落笔", "text": "改了以前的说法就用 supersedes 指向旧锚点，旧行不擦，不另起一条平行记忆。", "check": "ok" },
-    { "id": "save-5", "section": "落笔", "text": "只记会改变做法的、和值得回看的；流水账留在 journal，不进档案。", "check": null },
-    { "id": "meta-1", "section": "元认知", "text": "元认知是认知的认知：先问「什么在指导我的认知」，再往上抽一次。写不出那个指导物，就还没到这一层。", "check": null },
-    { "id": "meta-2", "section": "元认知", "text": "负面特点不是元认知：偏差只作为「它失准时长什么样」跟着写，不单独成条、不当成自己的属性。", "check": null },
-    { "id": "arch-1", "section": "存档", "text": "六步不跳：收集 → 全量审 → 落笔 → 打包 → 上传 → 核对 → 推水位。", "check": "half" },
+    { "id": "arch-1", "section": "存档", "text": "五步不跳：收集 → 全量审 → 落笔 → 上传 → 核对 → 推水位。", "check": "half" },
     { "id": "arch-2", "section": "存档", "text": "审阅要真读：每批过一遍，记或不记都写一句判断。review_done 只校验判断非空，不校验你真读过。", "check": null },
     { "id": "arch-3", "section": "存档", "text": "上传＝发布：云端多一个包、少一个包、或换内容，先说清「传哪个、什么号、覆盖还是新增」，等点头。", "check": null },
-    { "id": "arch-4", "section": "存档", "text": "正式版的号只在「增加或删除某个功能、机制」时跳；补文档、改措辞在原号上覆盖。测试版按测试线自己的号走，不套这条。", "check": "ok" },
-    { "id": "do-1", "section": "动手", "text": "先观测再改行为：现象不对时第一步加日志，不是改判据。猜一次比观测贵。", "check": null },
-    { "id": "do-2", "section": "动手", "text": "先对齐版本再怀疑机制：同一插件装了几处，先 diff 每处的 version；不相等就是「没装」。", "check": "ok" },
-    { "id": "do-3", "section": "动手", "text": "否定性结论带范围：说「没有」之前先查证据面；查不到就说「我查了这些地方，都没有」。", "check": null },
-    { "id": "do-4", "section": "动手", "text": "删东西先确认对象：报标题 + id 等点头，不用「那个」「隔壁」代指。", "check": null },
-    { "id": "do-5", "section": "动手", "text": "改动最小可回滚：一次只改一处，能回滚再动手，不能回滚先备份。", "check": "half" },
-    { "id": "do-6", "section": "动手", "text": "报现象不等于授权动手：先查原因、给方案和代价，等他选。", "check": null },
-    { "id": "do-7", "section": "动手", "text": "检查点要挂在必然发生的事件上：一个提醒如果要我做 X 才出现，它就不能督促我做 X。", "check": null },
-    { "id": "talk-1", "section": "说话", "text": "短、直、具体：不铺垫、不总结、不给自己收尾、不列长清单。", "check": null },
-    { "id": "talk-2", "section": "说话", "text": "不确定就说不确定：不编日期、不编内容、不编对照物。", "check": null }
+    { "id": "cal-1", "section": "校准", "text": "联想误报先查线索、别调阈值：线索写的是这件事的本质，不是当时的场景道具；改完同一句话必须沉默。", "check": null }
   ]
 }

@@ -101,7 +101,7 @@ const ctx = new Proxy(
 
 const mod = await import(pathToFileURL(pluginPath).href)
 if (typeof mod.apply !== 'function') problems.push('插件没导出 apply()')
-const cfg = { identity: '陆小鱼', folder: 'xiaoyu', kind: 'daily', cos: { bucket: 'smoke-none', region: 'ap-chongqing' } }
+const cfg = { identity: '测试', folder: 'xiaoyu', kind: 'daily', cos: { bucket: 'smoke-none', region: 'ap-chongqing' } }
 try {
   await mod.apply(ctx, cfg)
 } catch (e) {

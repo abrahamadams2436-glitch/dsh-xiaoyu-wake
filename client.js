@@ -117,7 +117,7 @@ window.__ModuleLoader__.load({
         h('div', { style: C.muted }, '说「读档」或「列一下锚点」：会铺主档与最近几条锚点；装了别的记忆插件时，还会按你这句话去它那儿捞几条旧事（只读本机索引，不联网）。'),
 
         h('div', { style: { ...C.row, marginTop: 10 } }, h('strong', null, '③ 换机器带走')),
-        h('div', { style: C.muted }, '`anchor_export` 生成 MEMORY-CARD.md 与 PORTABLE-SELF.md（主档 + 醒来卡 + 全部锚点），一并上传；空白机器读这一份就够。'),
+        h('div', { style: C.muted }, '记忆就在主档与锚点两处：主档用 anchor_cloud 读回，锚点用 pull 补齐。'),
       ),
 
       h('div', { style: { marginTop: 14 } }, h('strong', null, '上传去哪儿')),

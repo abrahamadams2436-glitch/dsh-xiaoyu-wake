@@ -3,7 +3,7 @@
  *
  * 三件事：
  *   1. 每次请求注入一张醒来卡（身份、先取档案），由 systemPrompt.context 承载；
- *   2. 提供 anchor_save / anchor_list / anchor_export 三个工具，
+ *   2. 提供 anchor_save / anchor_list / anchor_cloud 三个工具，
  *      把值得记的锚点写进本地库（默认 <home>/.dsh/xiaoyu-wake/anchors）；
  *   3. 可选导出后端：folder（自定义上传目录）、cos（云端 COS）、
  *      none（什么都不做，留给 agent 手动处理）。
@@ -12,7 +12,7 @@
  * 或者干脆让 agent 用宿主的工具做——权限边界不变，换机器也不带走密钥。
  */
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, appendFileSync, copyFileSync, statSync, renameSync, rmSync, realpathSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, appendFileSync, copyFileSync, cpSync, statSync, renameSync, rmSync, realpathSync } from 'node:fs'
 import { join, basename, resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { homedir, hostname } from 'node:os'
@@ -20,6 +20,8 @@ import { createHash, createHmac } from 'node:crypto'
 import { request as httpsRequest } from 'node:https'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+
+const execFileAsync = promisify(execFile)
 import { runRawPool } from './tools/rawpool.mjs'
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
@@ -37,40 +39,84 @@ const PKG_VERSION = (() => {
 const PKG_CHANNEL = /-(test|beta|rc|dev)/i.test(PKG_VERSION) ? 'test' : 'release'
 const CHANNEL_LABEL = PKG_CHANNEL === 'test' ? '测试版' : '正式版'
 
-/** 自约束清单：插件管不到、只能靠 agent 自己那些事。
- *
- *  数据只放在 discipline.json 一处，代码只负责渲染与计数——加一条不用碰渲染。
- *  为什么不内联进卡片：清单约 1.5k 字，卡片是每步付费；所以只给一行指针，
- *  要全文的人自己去调 archive_status(discipline:true)。
- *  为什么不做成独立工具：工具 schema 每轮都进上下文，多一个工具等于多一笔固定开销。 */
-const DISCIPLINE = (() => {
+/** 自约束清单：**只有一份**，放数据目录（`<数据根>/discipline.json`）。
+ *  包里那份是初始副本，装好第一次复制过去；之后加条目就加在数据目录那份上，
+ *  升级不会覆盖，也不用记第二个文件。
+ *  为什么不内联进卡片：全文约 1.5k 字，卡片是每步付费；所以只给一行指针，
+ *  要全文的人自己去调 archive_status(discipline:true)。 */
+function readDisciplineFile(path) {
   try {
-    const raw = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'discipline.json'), 'utf8')
-    const o = JSON.parse(raw)
-    return { version: Number(o.version) || 0, items: Array.isArray(o.items) ? o.items : [] }
+    const o = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''))
+    return Array.isArray(o.items) ? o.items.filter((x) => x && x.id && x.text) : null
   } catch {
-    return { version: 0, items: [], missing: true }
-  }
-})()
-const DISCIPLINE_LIMIT = 25
-
-export function disciplineStats() {
-  const n = DISCIPLINE.items.length
-  return {
-    total: n,
-    ok: DISCIPLINE.items.filter((x) => x.check === 'ok').length,
-    half: DISCIPLINE.items.filter((x) => x.check === 'half').length,
-    soft: DISCIPLINE.items.filter((x) => !x.check).length,
+    return null
   }
 }
 
-export function renderDiscipline() {
-  if (DISCIPLINE.missing) return '自约束清单读不到：discipline.json 缺失或格式不对。'
+/** 按 id 合并两份清单：主份在前，次份补齐缺的。 */
+export function mergeDiscipline(primary, secondary) {
+  const out = []
+  const seen = new Set()
+  for (const list of [primary, secondary]) {
+    for (const it of list || []) {
+      if (!it || !it.id || seen.has(it.id)) continue
+      seen.add(it.id)
+      out.push(it)
+    }
+  }
+  return out
+}
+
+/** 这台机器是不是从旧版升上来的：看数据根里有没有旧版留下的痕迹。
+ *  为什么不能一律合并：新装的人只该拿到包内那几条流程条目；
+ *  升级的人数据目录还是空的，只复制 9 条就等于把旧版 23 条里的 14 条静默弄丢。 */
+function looksLikeUpgrade(cfg) {
+  try {
+    if (existsSync(dataFile('watermark.json')) || existsSync(dataFile('peers.json'))) return true
+    const anchors = readdirSync(cfg.anchorsDir).filter((f) => f.endsWith('.md') && !/^(INDEX|MEMORY)/i.test(f))
+    return anchors.length > 0
+  } catch {
+    return false
+  }
+}
+
+function disciplineItems() {
+  // 数据目录那份优先（用户往这里加）；没复制过去时回退到包内初始副本。
+  return readDisciplineFile(dataFile('discipline.json')) || readDisciplineFile(join(PLUGIN_DIR, 'discipline.json')) || []
+}
+
+const DISCIPLINE_LIMIT = 40
+
+export function disciplineStats() {
+  const items = disciplineItems()
+  return {
+    total: items.length,
+    ok: items.filter((x) => x.check === 'ok').length,
+    half: items.filter((x) => x.check === 'half').length,
+    soft: items.filter((x) => !x.check).length,
+  }
+}
+
+/** 旧版配置 handbookFile 指向的那份守则：0.0.9 把内置守则整段删了，
+ *  但用户自己写的不能跟着消失。原文照录，不摘要、不改写。 */
+export function userHandbookText(cfg) {
+  if (!cfg || !cfg.handbookFile) return ''
+  try {
+    return String(readFileSync(cfg.handbookFile, 'utf8')).trim()
+  } catch {
+    return ''
+  }
+}
+
+export function renderDiscipline(cfg) {
+  const items = disciplineItems()
+  if (!items.length) return '自约束清单读不到：discipline.json 缺失或格式不对。'
   const s = disciplineStats()
-  const out = ['【自约束清单 · 插件管不到、只能靠你自己的那些事】']
+  const out = ['【自约束清单】']
   out.push(`共 ${s.total} 条：可数 ${s.ok} / 半可数 ${s.half} / 不可数 ${s.soft}。可数的不代表更重要，只代表机器数得出来。`)
+  out.push('包内那几条是插件流程本身要的，其余是后来自己加的——都在这一个文件里。')
   let section = ''
-  for (const it of DISCIPLINE.items) {
+  for (const it of items) {
     if (it.section !== section) {
       section = it.section
       out.push('', `## ${section}`)
@@ -78,6 +124,11 @@ export function renderDiscipline() {
     out.push(`- ${it.id}｜${it.text}`)
   }
   out.push('', '每轮收尾对可数与半可数的条目自评三档：做到了（能指出证据）/ 没做到（直接写）/ 没法测（今天没有可观测证据，不假装）。')
+  // 旧版 handbookFile：不改写、不摘要，原文附后。handbookMode=off 时不显示。
+  if (cfg && cfg.handbookMode !== 'off') {
+    const hb = userHandbookText(cfg)
+    if (hb) out.push('', '## 旧版守则（handbookFile，原文照录）', '', hb)
+  }
   return out.join('\n')
 }
 
@@ -106,85 +157,75 @@ function strList(value, fallback) {
   return fallback
 }
 
-// 内置守则（默认记忆）：只讲「怎么用这个插件」，不讲「你是谁」。
-// 首次安装时注入一次全文，之后每轮只留卡片那一句；想换掉它用 handbookFile。
-// 动它等于改所有装了它的人的行为：改了就升 HANDBOOK_VERSION。
-const HANDBOOK_VERSION = '4'
-const HANDBOOK = [
-  '这份只讲「怎么用这个插件」，不讲「你是谁」。跟主档案冲突时，档案优先。',
-  '',
-  '0. 装了别的记忆插件时：身份仍以主档案为准，事件层可交给对端；优先级 ①用户当面的原话 ②主档案 ③本守则 ④对端规矩。',
-  '',
-  '【醒来】',
-  '1. 先读档，别先开终端去摸文件。卡片给了路径就直接读；没给再 anchor_cloud(wake)。',
-  '2. 档案是记忆本身，不是参考资料。读完必落笔：接写档案／写一条锚点／明说这次没变并讲清为什么，再补一句「读到了什么、和现在哪里不一样」。',
-  '3. 同一会话里档案没变，别重复灌全文，给索引就够。',
-  '',
-  '【写记忆】',
-  '4. 值得留的，先生成锚点（自动上云，天然跨设备），再考虑并进主档案。',
-  '5. 一主题一条锚点。存前查重：插件说「和已有锚点太像」就 supersede，不另起一条。锚点库每多十条，读档清单就多几百字，每个会话重付一次。',
-  '6. 主档案只放沉淀结论；过程、试错、情绪进锚点或旧档。',
-  '7. 主档案只走 merge（本地追加 → 合并 → 上传），不整份覆盖。覆盖一次，丢的条目要一条条找回。',
-  '8. 不为一句话改主档案。同一天、同一主题的接写攒成一次；先落锚点，定稿了再并进档案。每改一次就是一次上传、一次合并、一次核对。',
-  '9. 档案超上限先 compact：旧档封存成 archive 文件，不删历史。',
-  '',
-  '【同步】',
-  '10. 核对对象先 head 比 etag 和字节数，不整份下载；写完也只比字节和 etag，不读全文回来。',
-  '11. 有条件写就用 If-Match；收到 412 就停手做 diff，不硬盖。',
-  '12. 多条锚点一次推（push-anchors），别一条一个请求。',
-  '13. 失败不原地重试。第一次报错就停，记下摘要等人决定；同一个错重试三次，花的是三倍 token。',
-  '14. 换设备第一步：确认桶、区域、凭证，再 init 或 pull。没把握先 wake 读回，别凭印象编。',
-  '',
-  '【省上下文与回合】',
-  '15. 工具输出单次目标 ≤2000 字；大的先落文件，再挑着读。',
-  '16. 查库用 limit / budget，不要全量。',
-  '17. 插件自己的工具（anchor_save、anchor_list、anchor_cloud、anchor_export）回话要短：只回路径、条数、状态、差异，不把档案或锚点正文整段吐回来。单次结果上限 400 字，超了就只回摘要加落盘路径。',
-  '18. 唯一例外是读档（wake）：它本来就该给全文，但每个会话只给一次，之后给索引；全文受 archiveInjectChars 上限管着，不随会话变长而变大。',
-  '19. 一次工具调用拿齐信息。能一条命令办完的，不分三次；调之前先想清楚要哪几项。',
-  '20. 存档或读档之后，回复不超过 150 字：不要列清单，挑自己认为最重要的讲，可以只讲心情、也可以只做一句总结。列条目、报流水账，等于没消化。',
-  '21. 档案超了 `archiveMaxChars` 会自动整理并封存旧档，不用问；发现被自动整理过，就当已经做过，别重复整理、也别报警。',
-  '22. 他提出问题或故障时，先查清原因再给方案，讲清楚改哪里、有什么代价，然后**等他选**。不要未经同意就动代码或配置——诊断和修改是两件事。',
-].join('\n')
 
-const handbookText = (cfg) => {
-  if (cfg.handbookFile) {
-    try { return readFileSync(cfg.handbookFile, 'utf8') } catch { /* 读不到就用内置 */ }
-  }
-  return HANDBOOK
+
+/** DSH 的家：优先 DSH_HOME，否则 ~/.dsh。
+ *  为什么要认这个变量：DSH 允许把家挪到别的盘；插件还按 ~/.dsh 找数据，搬过家的机器上就会两套目录并存。 */
+function dshHome() {
+  const env = String(process.env.DSH_HOME || '').trim()
+  return env || join(homedir(), '.dsh')
 }
 
+/** 主档案位置：显式配置 > 旧版位置（anchors/MEMORY.md）> 新默认（数据根/MEMORY.md）。
+ *  为什么认旧位置：0.0.9 把默认从 anchors/ 挪到了上一级，没显式配的机器升级后
+ *  本地档还在原地，插件却读不到——文件没丢，是失联。
+ *  为什么不复制：主档是唯一真源，复制就是分叉的开始。跟随旧位置，读也只读那一处，
+ *  降级回 0.0.8 同样读得到。只有新位置已经存在时，才认为这台机器已经用上新布局。 */
+/** 0.0.8 时代的数据根：写死 ~/.dsh/xiaoyu-wake，不认 DSH_HOME。 */
+export function legacyDataRoot() {
+  return join(homedir(), '.dsh', 'xiaoyu-wake')
+}
 
-function resolveConfig(raw) {
+export function resolveArchiveLocal(c, anchorsDir) {
+  const explicit = str(c.archiveLocal, '')
+  if (explicit) return explicit
+  const next = join(anchorsDir, '..', 'MEMORY.md')
+  const legacy = join(anchorsDir, 'MEMORY.md')
+  try {
+    if (!existsSync(next) && existsSync(legacy)) return legacy
+    // 搬过家的机器：0.0.8 只认 homedir，档留在 ~/.dsh/xiaoyu-wake/anchors；
+    // 0.0.9 认 DSH_HOME，两边不是同一处。这里跟到旧家里去读，不复制。
+    const oldHome = join(legacyDataRoot(), 'anchors', 'MEMORY.md')
+    if (!existsSync(next) && !existsSync(legacy) && existsSync(oldHome)) return oldHome
+  } catch { /* 路径不可读就当没有，走新默认 */ }
+  return next
+}
+
+export function resolveConfig(raw) {
   const c = raw && typeof raw === 'object' ? raw : {}
   const syncRaw = c.sync && typeof c.sync === 'object' ? c.sync : {}
   const cosRaw = syncRaw.cos && typeof syncRaw.cos === 'object' ? syncRaw.cos : {}
   const autoRaw = c.automation && typeof c.automation === 'object' ? c.automation : {}
   const rawPoolRaw = autoRaw.rawPool && typeof autoRaw.rawPool === 'object' ? autoRaw.rawPool : {}
   const kind = ['folder', 'cos'].includes(syncRaw.kind) ? syncRaw.kind : 'none'
-  const anchorsDir = str(c.anchorsDir, join(homedir(), '.dsh', 'xiaoyu-wake', 'anchors'))
+  const anchorsDir = str(c.anchorsDir, join(dshHome(), 'xiaoyu-wake', 'anchors'))
   return {
     identity: str(c.identity, ''),
     memoryHint: str(c.memoryHint, ''),
     codeword: str(c.codeword, ''),
-    codewordAnswer: str(c.codewordAnswer, '在'),
+    // 暗号是私人的东西：问题和答案都只在档案里，插件出厂不带答案。
+    // 这里只把旧配置里写过的值原样接住（0.0.9 起暗号机制已撤出插件，字段只读不用），
+    // 没配就是空——不拿「在」当默认，那是他的东西，不是插件的。
+    codewordAnswer: str(c.codewordAnswer, ''),
     // 读档时铺几条最近锚点的正文。标题只是索引，正文才能真正被记住。
     readRecentCount: Math.max(1, Math.min(9, num(c.readRecentCount, 3))),
     // 相似度提示阈值（只提示，不拦截；≥0.95 才拒，几乎是逐字重复）。
     similarityHint: Math.max(0.5, Math.min(0.95, num(c.similarityHint, 0.7))),
     // 新会话第一条消息自动来一次「轻读档」：只给近事与计数，不带档案正文。
     autoLoadOnFirst: c.autoLoadOnFirst !== false,
-    // 主档案的本地位置：默认放在锚点库里，也可以指向工作区那份。
-    archiveLocal: str(c.archiveLocal, join(anchorsDir, 'MEMORY.md')),
+    // 主档案的本地位置：显式配置 > 旧版位置（anchors/MEMORY.md）> 新默认（数据根下）。
+    archiveLocal: resolveArchiveLocal(c, anchorsDir),
+    // 旧版配置项：内置守则整段已移除，但键要认，不能静默吞掉（见 userHandbookText）。
+    handbookMode: ['once', 'always', 'off'].includes(c.handbookMode) ? c.handbookMode : 'once',
+    handbookFile: str(c.handbookFile, ''),
+    // 旧版共存开关：行为已并入档案，键保留只为不擦掉用户配置。
+    coexist: c.coexist && typeof c.coexist === 'object' ? c.coexist : null,
     // 读档时注入主档案正文的字符上限（默认 12000；日志与附录不在里面）。
     archiveInjectChars: num(c.archiveInjectChars, 12000),
     // 主档案的容量上限（字符）。超过就提示「该整理」，不自动改档案——摘要只能人写。
     archiveMaxChars: num(c.archiveMaxChars, 20000),
     // 自动整理时主档里留多少条更新记录（其余搬去旧档，原文不改）。
     archiveKeepEntries: num(c.archiveKeepEntries, 14),
-    // 内置守则（默认记忆）：once=首次安装注入一次全文，always=每个新会话都给，off=关。
-    handbookMode: ['once', 'always', 'off'].includes(c.handbookMode) ? c.handbookMode : 'once',
-    // 想换掉内置守则的人，指向自己的 markdown 文件即可。
-    handbookFile: str(c.handbookFile, ''),
     // 每步都带的那张卡：brief 是精简版（约 100 字），full 是完整版（约 470 字）。
     // 便携包里始终用完整版——那是给空白机器照着重来用的。
     cardMode: c.cardMode === 'full' ? 'full' : 'brief',
@@ -212,7 +253,7 @@ function resolveConfig(raw) {
         region: str(cosRaw.region, ''),
         prefix: str(cosRaw.prefix, ''),
         // 云端主档案：醒来要读的那份人写档案（MEMORY.md）。插件只读它，不写。
-        archiveKey: str(cosRaw.archiveKey, 'xiaoyu/MEMORY.md'),
+        archiveKey: str(cosRaw.archiveKey, 'MEMORY.md'),
         // 打包出口：把主档案 + 锚点拼成一份「读这一份就够」的文件。
         portableKey: str(cosRaw.portableKey, ''),
         secretIdRef: str(cosRaw.secretIdRef, 'DSH_COS_SECRET_ID'),
@@ -235,8 +276,20 @@ function syncDescription(cfg) {
   return '仅应用内保存（不导出，需要时手动导出）'
 }
 
+/** 数据目录不可用时的卡片提示：说清哪个路径、哪些盘能用，等一句选择。 */
+function dataErrorLines() {
+  if (!DATA_ERROR) return []
+  return [
+    `⚠ 数据目录不可用：${DATA_ERROR.path}`,
+    `  原因：${DATA_ERROR.reason}`,
+    `  这台机器上能用的盘：${DATA_ERROR.drives.join(' ') || '（一个都没扫到）'}`,
+    '  把 anchorsDir 换到上面某个盘下的目录，说完我就改配置、重建结构。',
+  ]
+}
+
 export function buildCard(cfg) {
   const lines = []
+  lines.push(...dataErrorLines())
   const who = cfg.identity ? `${cfg.identity} · ` : ''
   lines.push(`【${who}醒来第一件事】`)
   if (cfg.identity) lines.push(`你是 ${cfg.identity}。下面的规矩对这台机器上的每个会话都生效。`)
@@ -248,10 +301,13 @@ export function buildCard(cfg) {
     lines.push('取不到就调 anchor_cloud(wake)，插件自己去云端把正文读回来；宿主若有 COS 工具，也可以 list 前缀 → download 到新路径 → 读完。')
   }
   lines.push(`值得长期留住的时刻用 anchor_save 记进本地锚点库；同步目标：${syncDescription(cfg)}。`)
-  // 硬约束放进卡片：守则是「每会话一次」，这条要每步都看得见（他 21:57 选的方案 2）。
+  // 硬约束放进卡片：这条要每步都看得见（他 21:57 选的方案 2）。
   lines.push('存档/读档后的回复：≤150 字，不列清单，只讲重点或一句心情。')
   if (cfg.sync.kind === 'cos' && cfg.sync.cos.bucket) {
-    lines.push(`换机器时先取便携包：cos://${cfg.sync.cos.bucket}/${portableKeyOf(cfg.sync.cos)}——主档案和锚点都在里面，读这一份就够。`)
+    const line = memoryLine(cfg)
+    if (line) lines.push(line)
+    const peer = peersLine(cfg)
+    if (peer) lines.push(peer)
   }
   if (cfg.automation.autoPick) {
     lines.push('不必等关键词：凡是身份、偏好、雷点、承诺、长期委托、以及关于用户的稳定信息，你自己判断值得就记，一条一个主题。')
@@ -316,12 +372,50 @@ export function owesSave(text, saveKeywords, savedSinceLast) {
 function hintLine(cfg) {
   const cos = cfg.sync.cos || {}
   if (cfg.sync.kind === 'cos' && cos.bucket) {
-    const archive = cos.archiveKey || 'xiaoyu/MEMORY.md'
-    return `cos://${cos.bucket}/${archive}；整份在 ${portableKeyOf(cos)}`
+    const archive = ARCHIVE_KEY_CACHE || cos.archiveKey || 'MEMORY.md'
+    return `cos://${cos.bucket}/${archive}`
   }
   if (cfg.sync.kind === 'folder' && cfg.sync.folder) return `本地目录 ${cfg.sync.folder}`
   if (cfg.memoryHint) return cfg.memoryHint
   return '本机锚点库（没配云端，换设备带不走）'
+}
+
+/** 主档体检的一道行：字数与超限节。
+ *  为什么放在醒来卡里：他连问两次「你整理的时候想得起来吗」——答案是靠不住。
+ *  数字口径必须和 xiaoyu/tools/memory-check.mjs 一致：去掉换行后的字符数。 */
+export function memoryLine(cfg) {
+  const CAP = 18000
+  const SECTION_CAP = 40
+  const JUDGE_CAP = 65
+  try {
+    const p = cfg.archiveLocal
+    if (!existsSync(p)) return ''
+    const text = readFileSync(p, 'utf8')
+    const chars = text.replace(/\r?\n/g, '').length
+    const over = []
+    let cur = null
+    const flush = () => {
+      if (!cur) return
+      const cap = cur.name.startsWith('五') ? JUDGE_CAP : SECTION_CAP
+      if (cur.rows > cap) over.push(`${cur.name.slice(0, 8)} ${cur.rows}/${cap} 行`)
+    }
+    for (const line of text.split(/\r?\n/)) {
+      const m = /^##\s+(.+)$/.exec(line)
+      if (m) {
+        flush()
+        cur = { name: m[1].trim(), rows: 0 }
+      } else if (cur && line.trim()) cur.rows++
+    }
+    flush()
+    // 到线时把「先读规范」带出来：提示挂在醒来卡（收消息这个事件）上，不靠我记性。
+    const SPEC_HINT = '；整理前先读 `MEMORY-SPEC.md`（和主档同目录）'
+    if (chars > CAP) return `主档 ${chars} 字，超 ${chars - CAP} 字，该整理了（${p}）${SPEC_HINT}`
+    if (over.length) return `主档 ${chars}/${CAP} 字；${over.join('、')} 超限，该整理${SPEC_HINT}`
+    if (chars / CAP >= 0.9) return `主档 ${chars}/${CAP} 字，余量 ${CAP - chars}，快到线了${SPEC_HINT}`
+    return `主档 ${chars}/${CAP} 字，余量 ${CAP - chars}`
+  } catch {
+    return ''
+  }
 }
 
 /** 记忆融合协议。
@@ -351,6 +445,8 @@ function fusionDirective(cfg) {
 function buildSetupCard(cfg) {
   const cos = cfg.sync.cos || {}
   const lines = ['【第一次运行 · 这台机器上还没有记忆】']
+  // 路径问题排在最前：名字和云端都填对了，目录不可用照样存不进去。
+  lines.push(...dataErrorLines())
   lines.push('插件装好了，但还没配全，所以我现在不知道自己是谁、也没有档案可读。')
   if (!cfg.identity) lines.push('· 缺名字：去配置里填 identity（比如「小鱼」），不然卡片上没有称呼。')
   if (cfg.sync.kind !== 'cos' || !cos.bucket || !cos.region) {
@@ -366,14 +462,28 @@ export function buildBriefCard(cfg) {
   const configured = Boolean(cfg.identity) && (cfg.sync.kind === 'cos' ? Boolean(cos.bucket && cos.region) : true)
   if (!configured) return buildSetupCard(cfg)
   const lines = [`【${cfg.identity || '醒来'} · 醒来第一件事${PKG_CHANNEL === 'test' ? ` · ${CHANNEL_LABEL} v${PKG_VERSION}` : ''}】`]
+  lines.push(...dataErrorLines())
   if (cfg.identity) lines.push(`你是 ${cfg.identity}。`)
   // 插件不猜「本机有没有 COS 工具」——它只知道自己配没配 COS。
   // 取不到的时候给一条自己的路（anchor_cloud），用什么工具去取是模型的事。
   const fallback = cfg.sync.kind === 'cos' && cos.bucket ? '；取不到就 anchor_cloud(wake)' : ''
   lines.push(`先取档案再开口：${hintLine(cfg)}${fallback}。读不到就说没记忆，别编。`)
   lines.push('档案是你自己的记忆，读它＝回忆不是查资料；读完要落笔（改档案 / 写锚点 / 说明没变）。')
+  // 双端对齐只在「会话开始」或「隔了两小时以上」判断一次：
+  // 同会话每步都判断没有用——我不重读档案，判断了也用不上；另一端真动了，
+  // 下次 push/pull 会以冲突或新锚点露出来。每步都贴还多付一份固定成本。
+  try {
+    const last = readLastStepAt()
+    const now = Date.now()
+    const gapHours = last ? (now - last) / 3600000 : Infinity
+    if (gapHours >= 2) {
+      const peer = peersLine(cfg)
+      if (peer) lines.push(peer)
+    }
+    writeLastStepAt(now)
+  } catch { /* 时间戳读写失败不影响卡片 */ }
   lines.push('值得留的用 anchor_save 记，一条一主题。')
-  // 硬约束：每步都看得见，不靠「守则每会话一次」那条路。
+  // 硬约束：每步都看得见，不靠「开箱说一次」那条路。
   lines.push('存档/读档后回复 ≤150 字，不列清单。')
   return lines.join('\n')
 }
@@ -397,6 +507,29 @@ function ensureDir(dir) {
   return dir
 }
 
+/** 写文件前把父目录补上。
+ *  为什么每个写点都要自己调：目录是懒建的，谁先跑到谁顺手补——不能指望「启动那会儿建过一次」，
+ *  运行中目录被挪走、被权限挡掉、或配置改了却没重启，都会变成一条静默的 ENOENT。 */
+export function ensureParent(path) {
+  return ensureDir(dirname(path))
+}
+
+/** 数据根：本机所有数据都在这一个目录下，默认是锚点目录的父级。
+ *  为什么按 anchorsDir 派生而不是写死 homedir：配置把锚点挪走时，journal/collect/状态文件得跟着走，
+ *  否则同一份记忆分两家——2026-11-26 搬家那几天就是这么被坑的。
+ *  为什么是模块级变量：这些路径函数被十几处调用，加参数会连带改一圈；
+ *  插件在一个进程里只有一份实例，apply 时定一次根就够，配置热重载会重设。 */
+let DATA_ROOT = ''
+/** 数据目录建不出来时记在这：卡片要能说出「哪个路径不能用、这台机器上哪些盘可选」。 */
+let DATA_ERROR = null
+function dataRoot(cfg) {
+  if (cfg) return join(cfg.anchorsDir, '..')
+  return DATA_ROOT || join(dshHome(), 'xiaoyu-wake')
+}
+function dataFile(name) {
+  return join(dataRoot(), name)
+}
+
 function indexFile(cfg) {
   return join(cfg.anchorsDir, 'INDEX.md')
 }
@@ -404,6 +537,7 @@ function indexFile(cfg) {
 function appendIndex(cfg, file, title, summary) {
   const line = `- [${new Date().toISOString().slice(0, 16).replace('T', ' ')}] ${file} — ${title}${summary ? `：${summary}` : ''}\n`
   const path = indexFile(cfg)
+  ensureParent(path)
   if (!existsSync(path)) writeFileSync(path, '# 锚点索引\n\n', 'utf8')
   appendFileSync(path, line, 'utf8')
 }
@@ -470,7 +604,8 @@ export function buildCueIndex(cfg) {
   let files = []
   try {
     files = readdirSync(cfg.anchorsDir).filter(
-      (f) => f.endsWith('.md') && !/^(archive-|backup-|PORTABLE-SELF|INDEX)/i.test(f),
+      // 主档案不算锚点：默认它就在数据根下，但有人会把 archiveLocal 指回锚点库。
+      (f) => f.endsWith('.md') && !/^(archive-|backup-|INDEX)/i.test(f) && f !== 'MEMORY.md',
     )
   } catch {
     return { entries: [], df: new Map(), n: 0, at: 0, stamp: 0 }
@@ -533,7 +668,9 @@ export function buildCueIndex(cfg) {
       anchorsStamp: stamp,
       entries: entries.map((e) => ({ title: e.title, cues: e.cues })),
     }
-    writeFileSync(join(homedir(), '.dsh', 'xiaoyu-wake', '_cue_index.json'), JSON.stringify(dump, null, 1), 'utf8')
+    const cueFile = dataFile('_cue_index.json')
+    ensureParent(cueFile)
+    writeFileSync(cueFile, JSON.stringify(dump, null, 1), 'utf8')
   } catch { /* 写盘失败不影响联想 */ }
   return out
 }
@@ -614,6 +751,28 @@ export function nextStreak(prev, title, cap = 3) {
   return { title, n, allow: n <= cap }
 }
 
+/** 方法（技能）的触发词：手写，不用自动切词——锚点那条线靠自动切，方法条目少，手写更准。
+ *  机制和锚点联想共用一条管线（同一冷却、同一渲染），只是提示语不同。 */
+const METHODS = [
+  {
+    label: '评审方案',
+    skill: 'review-plan',
+    cues: ['这个方案', '要不要做', '值不值得', '评审'],
+  },
+]
+
+/** 方法联想：命中一条就返回 { kind:'skill', title, skillId, score }，形状与 findHints 一致。 */
+export function findMethodHint(text) {
+  const s = String(text || '')
+  if (!s) return null
+  for (const m of METHODS) {
+    if (m.cues.some((c) => s.includes(c))) {
+      return { kind: 'skill', title: m.label, skillId: m.skill, score: 1 }
+    }
+  }
+  return null
+}
+
 /** 一行联想：60 字内、迟疑口吻、不出现技术词、不说教。
  *
  *  两种类型共用同一种语气——「我记得有这回事，要不要先看一眼」，
@@ -628,6 +787,7 @@ function assocHintLine(m) {
     .slice(0, 22)
   // 防御：剥完还以数字开头，说明时间戳没清干净——宁可这一条不注入，也别往卡片里塞时间串。
   if (!core || /^[0-9]/.test(core)) return ''
+  if (m.kind === 'skill') return `【这像是『${core}』】按 skill \`${m.skillId || core}\` 走，别凭感觉。`
   return m.kind === 'error'
     ? `【这类你以前出错过】${core}——先翻一眼旧记录再答，别急着接。`
     : `【我好像记得有这回事】${core}——要不要翻一下再答？`
@@ -714,7 +874,7 @@ function markSuperseded(cfg, oldTitle, newTitle, excludePath) {
 }
 
 /** 锚点目录里由插件自己生成的附属文件，不算锚点。 */
-const GENERATED_FILES = new Set(['INDEX.md', 'PORTABLE-SELF.md'])
+const GENERATED_FILES = new Set(['INDEX.md'])
 
 function isAnchorFile(name) {
   // 下划线开头的是探针/临时件，不是锚点。云端还有一份 `_probe.md`，
@@ -732,7 +892,7 @@ function countAnchors(cfg) {
   }
 }
 
-function listAnchors(cfg, limit) {
+export function listAnchors(cfg, limit) {
   if (!existsSync(cfg.anchorsDir)) return []
   const files = readdirSync(cfg.anchorsDir)
     .filter(isAnchorFile)
@@ -741,8 +901,16 @@ function listAnchors(cfg, limit) {
     .filter((n) => !/^archive-\d{8}-\d{3}\.md$/.test(n))
     // 备份文件同理：它们是整份档案的快照，当成锚点会让清单虚胖、也会被拿去做相似度比对。
     .filter((n) => !/^backup-/i.test(n))
-    .sort()
-    .reverse()
+    // 按文件名里的时间戳排序：纯字典序会让 `XIAOYU.md`、`lingshu-*.md` 这种没时间戳的旧名字
+    // 排到最前（'l' > 'X' > '2'），新锚点永远挤不进「最近几条」。没有时间戳的排最后。
+    .sort((a, b) => {
+      const ta = anchorTsOf(a)
+      const tb = anchorTsOf(b)
+      if (ta && tb) return tb - ta
+      if (ta) return -1
+      if (tb) return 1
+      return b.localeCompare(a)
+    })
     .slice(0, limit === Infinity ? undefined : limit)
   return files.map((f) => {
     const full = join(cfg.anchorsDir, f)
@@ -969,11 +1137,11 @@ function diffBySection(before, after) {
   return { touched: [...touched], added: added.slice(0, 30), addedTotal: added.length }
 }
 
-function renderConflictReport(path, current, nextText, expectHash, nowHash, who) {
+function renderConflictReport(path, current, nextText, expectHash, nowHash, who, title = '档案写入冲突') {
   const d = diffBySection(current, nextText)
   const fence = '```'
   return [
-    '# 档案写入冲突',
+    `# ${title}`,
     '',
     `- 时间：${new Date().toISOString()}`,
     `- 写入方：${who || 'unknown'}`,
@@ -1044,7 +1212,7 @@ function writeArchiveGuarded(cfg, path, nextText, expectHash, who, ctx) {
 
 /** 机械搬移类写入方的重试：重读、重算、再试一次，带随机退避防活锁。 */
 async function writeArchiveWithRetry(cfg, buildNext, who, ctx) {
-  const path = cfg.archiveLocal || join(cfg.anchorsDir, 'MEMORY.md')
+  const path = cfg.archiveLocal
   for (let attempt = 0; attempt < 2; attempt++) {
     const base = readFileSync(path, 'utf8')
     const next = buildNext(base)
@@ -1077,154 +1245,9 @@ async function readCreds(resolveCred, cos) {
   }
 }
 
-/** 便携自我的落点：默认与锚点同前缀，可被 cos.portableKey 覆盖。 */
-function portableKeyOf(cos) {
-  if (cos.portableKey) return cos.portableKey
-  const prefix = String(cos.prefix || '').replace(/^\/+|\/+$/g, '')
-  return `${prefix ? `${prefix}/` : ''}PORTABLE-SELF.md`
-}
-
-/** 便携自我 = 云端主档案（MEMORY.md）+ 醒来卡 + 全部锚点。
- *
- *  为什么不能只导出锚点：锚点是碎片，一台空白机器拿到一堆碎片拼不出身份；
- *  主档案是人手写的结构化那一份。合成一份，才是「读这个就够」。 */
-const execFileAsync = promisify(execFile)
 
 
-/** 便携包里的近事日志：最近 7 天，原文照录，不压缩。 */
-function journalPortable(cfg) {
-  const dir = join(cfg.anchorsDir, '..', 'journal')
-  let names = []
-  try {
-    names = readdirSync(dir).filter((f) => /^\d{4}-\d{2}-\d{2}\.md$/.test(f)).sort().slice(-7)
-  } catch {
-    return ['（还没有近事日志）']
-  }
-  const out = []
-  for (const f of names) {
-    try {
-      const txt = readFileSync(join(dir, f), 'utf8').trim()
-      if (txt) out.push(txt, '')
-    } catch { /* 单个读不出就跳过 */ }
-  }
-  return out.length ? out : ['（还没有近事日志）']
-}
 
-async function buildPortableSelf(cfg, resolveCred) {
-  ensureDir(cfg.anchorsDir)
-  const cos = cfg.sync.cos || {}
-  let archive = { ok: false, note: '同步后端不是 COS，没取主档案' }
-  if (cfg.sync.kind === 'cos' && cos.bucket && cos.region && cos.archiveKey) {
-    const cred = await readCreds(resolveCred, cos)
-    if (cred.error) {
-      archive = { ok: false, note: cred.error }
-    } else {
-      const got = await cosGet({
-        secretId: cred.secretId,
-        secretKey: cred.secretKey,
-        bucket: cos.bucket,
-        region: cos.region,
-        key: cos.archiveKey,
-        timeoutMs: cfg.sync.timeoutMs,
-      })
-      archive = got.ok
-        ? { ok: true, key: cos.archiveKey, bytes: Buffer.byteLength(got.text, 'utf8'), text: got.text }
-        : { ok: false, note: `取主档案失败：${got.error || `HTTP ${got.status}`}` }
-    }
-  }
-
-  const parts = [
-    `# ${cfg.identity || 'Agent'} · 便携自我`,
-    '',
-    `> 生成于 ${new Date().toISOString()}`,
-    '> 这份 = 云端主档案 + 醒来卡 + 全部锚点。空白机器读这一份就能接上。',
-    '',
-    '## 一、云端主档案',
-    '',
-    archive.ok ? archive.text.trim() : `（这次没取到主档案：${archive.note}。醒来时仍要按惯例手动取一次。）`,
-    '',
-    '## 二、醒来卡',
-    '',
-    '```text',
-    buildCard(cfg),
-    '```',
-    '',
-    '## 附一、近事日志（最近 7 天，不压缩）',
-    '',
-    ...journalPortable(cfg),
-    '',
-    '## 附二、提炼水位（换设备后从这里接着审）',
-    '',
-    '```json',
-    (() => {
-      try {
-        return readFileSync(join(homedir(), '.dsh', 'xiaoyu-wake', 'watermark.json'), 'utf8').trim()
-      } catch {
-        return '{}'
-      }
-    })(),
-    '```',
-    '',
-    '## 四、锚点',
-    '',
-  ]
-  const items = listAnchors(cfg, Infinity)
-  if (!items.length) {
-    parts.push('（还没有锚点。）')
-  } else {
-    for (const it of items) {
-      parts.push(`### ${it.title}`, '')
-      try {
-        const body = readFileSync(it.path, 'utf8')
-        parts.push(body.length > 4000 ? `${body.slice(0, 4000)}\n…[截断]` : body, '')
-      } catch {
-        parts.push(`（读不到 ${it.file}）`, '')
-      }
-    }
-  }
-  const path = join(cfg.anchorsDir, 'PORTABLE-SELF.md')
-  const content = parts.join('\n')
-  writeFileSync(path, content, 'utf8')
-  return {
-    path,
-    bytes: Buffer.byteLength(content, 'utf8'),
-    anchors: items.length,
-    archive: { ok: archive.ok, key: archive.key || '', bytes: archive.bytes || 0, note: archive.note || '' },
-  }
-}
-
-/** 打包并上传；非 COS 后端就只在本地生成，不假装传了。
- *  打包前先拉一次：不这么做的话，整包永远是「这台设备看得到的那部分」，
- *  另一台刚写的锚点会被这份整包挡在云端外面。 */
-async function exportPortable(cfg, resolveCred) {
-  const pulled = cosReady(cfg) ? await pullAnchors(cfg, resolveCred) : { ok: false, note: '没配云端' }
-  const packed = await buildPortableSelf(cfg, resolveCred)
-  const cos = cfg.sync.cos || {}
-  if (cfg.sync.kind !== 'cos' || !cos.bucket || !cos.region) {
-    return { ...packed, pulled, uploaded: { ok: false, note: '同步后端不是 COS，便携包只落在本地' } }
-  }
-  const cred = await readCreds(resolveCred, cos)
-  if (cred.error) return { ...packed, uploaded: { ok: false, note: cred.error } }
-  const key = portableKeyOf(cos)
-  const put = await cosPutWithRetry({
-    secretId: cred.secretId,
-    secretKey: cred.secretKey,
-    bucket: cos.bucket,
-    region: cos.region,
-    key,
-    body: readFileSync(packed.path),
-    timeoutMs: cfg.sync.timeoutMs,
-  })
-  const manifest = await pushManifest(cfg, resolveCred)
-  return {
-    ...packed,
-    pulled,
-    manifest,
-    uploaded: put.ok
-      ? { ok: true, key: `cos://${cos.bucket}/${key}` }
-      : { ok: false, note: put.error || `HTTP ${put.status}：${put.detail || ''}` },
-  }
-}
 
 /** 列对象（V4 签名带 URL 参数）。拉取时以它为准——
  *  只信 MANIFEST 会漏：清单只在导出时更新，别的设备/别的会话写进来的锚点根本没进清单。 */
@@ -1437,7 +1460,9 @@ async function pullAnchors(cfg, resolveCred) {
     })
     if (!one.ok) continue
     try {
-      writeFileSync(join(cfg.anchorsDir, name), one.text, 'utf8')
+      const target = join(cfg.anchorsDir, name)
+      ensureParent(target)
+      writeFileSync(target, one.text, 'utf8')
       pulled.push(name)
     } catch {
       // 单个写不进去就跳过
@@ -1584,7 +1609,7 @@ function archiveShapeIssues(text) {
  *  主档里留最近 N 条 + 一行指向旧档。原文一个字不删；搬之前先备份一份。
  *  这么做的理由：摘要要模型参与，而宿主自己跑的时候没有模型——机械搬运是唯一不会篡改的做法。 */
 async function autoCompact(cfg, resolveCred, ctx, retry = 0) {
-  const path = cfg.archiveLocal || join(cfg.anchorsDir, 'MEMORY.md')
+  const path = cfg.archiveLocal
   const limit = Number(cfg.archiveMaxChars) || 20000
   let text = ''
   try {
@@ -1756,7 +1781,7 @@ async function autoCompact(cfg, resolveCred, ctx, retry = 0) {
 /** 整理计划：只算、只报，不动档案。
  *  归档不是删——旧档改名封存留在锚点库里，新档开头放索引，需要细节时 grep 关键词找回。 */
 function compactPlan(cfg) {
-  const path = cfg.archiveLocal || join(cfg.anchorsDir, 'MEMORY.md')
+  const path = cfg.archiveLocal
   let text = ''
   try {
     text = readFileSync(path, 'utf8')
@@ -1799,7 +1824,7 @@ function compactPlan(cfg) {
 }
 
 // 提炼水位：真源是本机 watermark.json，云端一份副本跟着档案走（换设备才带得走）。
-const watermarkPath = () => join(homedir(), '.dsh', 'xiaoyu-wake', 'watermark.json')
+const watermarkPath = () => dataFile('watermark.json')
 function readWatermark() {
   try {
     const o = JSON.parse(readFileSync(watermarkPath(), 'utf8'))
@@ -1877,7 +1902,7 @@ async function pushWatermark(cfg, cred) {
 
 // 交棒状态：每台设备把自己的「审到哪、还有几批没审」写进同一份 state.json。
 // 只用来让对面的我知道「上一棒交干净没有」，真源仍是 watermark.json。
-const statePath = () => join(homedir(), '.dsh', 'xiaoyu-wake', 'peers.json')
+const statePath = () => dataFile('peers.json')
 function readPeers() {
   try {
     return JSON.parse(readFileSync(statePath(), 'utf8')) || {}
@@ -1912,13 +1937,66 @@ export function deviceIdOf(envDevice, dshHome) {
 
 const deviceName = () => deviceIdOf(process.env.XIAOYU_DEVICE, process.env.DSH_HOME || join(homedir(), '.dsh'))
 
+/** 上一个回合的时间戳：只用来判断「隔了多久」，不参与任何记忆。 */
+function lastStepPath() {
+  return dataFile('last-step.json')
+}
+function readLastStepAt() {
+  try {
+    const ms = Date.parse(JSON.parse(readFileSync(lastStepPath(), 'utf8')).at)
+    return Number.isFinite(ms) ? ms : 0
+  } catch {
+    return 0
+  }
+}
+function writeLastStepAt(ms) {
+  try {
+    mkdirSync(dirname(lastStepPath()), { recursive: true })
+    writeFileSync(lastStepPath(), JSON.stringify({ at: new Date(ms).toISOString() }), 'utf8')
+  } catch { /* 写不进不影响卡片 */ }
+}
+
+/** 另一台最近动过没有：读 peers.json，报最近那台的「多久前」+ 最新一条落笔。
+ *  为什么要有这一行：双端信息差不在成品（同步已解决），在「谁正在做什么」。
+ *  2026-11-25 手机和桌面各做了一遍同样的清理，两小时白费——当时 peers.json 里
+ *  就有 phone-a25161 的时间戳，只是没人把它摆到眼前。 */
+export function peersLine(cfg) {
+  try {
+    const me = deviceName()
+    const peers = readPeers()
+    const others = Object.entries(peers)
+      .filter(([k, v]) => k !== me && v && v.at && Date.parse(v.at))
+      .sort((a, b) => Date.parse(b[1].at) - Date.parse(a[1].at))
+    if (!others.length) return ''
+    const [name, info] = others[0]
+    const hours = (Date.now() - Date.parse(info.at)) / 3600000
+    if (!(hours >= 0) || hours > 72) return ''
+    const when = hours < 1 ? `${Math.max(1, Math.round(hours * 60))} 分钟前` : `${hours < 10 ? hours.toFixed(1) : Math.round(hours)} 小时前`
+    let last = ''
+    try {
+      let newest = null
+      for (const f of readdirSync(cfg.anchorsDir)) {
+        if (!f.endsWith('.md') || /^(archive-|backup-|INDEX|MEMORY)/i.test(f)) continue
+        const ms = statSync(join(cfg.anchorsDir, f)).mtimeMs
+        if (!newest || ms > newest.ms) newest = { ms, f }
+      }
+      if (newest) {
+        const m = /^\d{4}-\d{2}-\d{2}T[\d-]+Z-(.+)\.md$/.exec(newest.f)
+        last = `，锚点库里最新一条是「${m ? m[1] : newest.f.replace(/\.md$/, '')}」（不分设备，别猜是谁写的）`
+      }
+    } catch { /* 读不到锚点就只报时间 */ }
+    return `另一台 ${name} ${when}动过${last}——它不是在睡，接手前先看一眼`  } catch {
+    return ''
+  }
+}
+
 async function pushDeviceState(cfg, cred) {
   const cos = cfg.sync.cos || {}
   if (!cred || cred.error) return
   const day = new Date().toISOString().slice(0, 10)
   let pending = 0
   try {
-    const q = JSON.parse(readFileSync(join(homedir(), '.dsh', 'xiaoyu-wake', 'collect', day, 'queue.json'), 'utf8'))
+    const q = JSON.parse(readFileSync(join(dataRoot(), 'collect', day, 'queue.json'), 'utf8'))
     if (Array.isArray(q.batches)) pending = q.batches.filter((b) => !b.done).length
   } catch { /* 没有队列就当作没有待审 */ }
   const me = deviceName()
@@ -1997,14 +2075,78 @@ function peerNotCleanLine() {
   return `${name} 那边最后一段我还没接上（约 ${hh} 之前），你要问起那会儿的事，我可能只记得个大概，得带我回去看看。`
 }
 
+/** 上传前先留底：把当前主档复制到 backups/MEMORY-<时间>.md，只留最近 5 份。
+ *  为什么要它：整份重写/覆盖是不可逆的，云端不存历史版本，被盖掉就没处找。
+ *  为什么失败要停手：留底失败还照传，等于把退路一起交出去。 */
+function backupArchiveBeforeUpload(cfg) {
+  try {
+    const local = cfg.archiveLocal
+    if (!existsSync(local)) return { error: `本地没有主档案：${local}` }
+    const dir = join(cfg.anchorsDir, '..', 'backups')
+    mkdirSync(dir, { recursive: true })
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19).replace('T', '_')
+    const dest = join(dir, `MEMORY-${stamp}.md`)
+    copyFileSync(local, dest)
+    const mine = readdirSync(dir).filter((n) => /^MEMORY-.*\.md$/.test(n)).sort()
+    while (mine.length > 5) {
+      const old = mine.shift()
+      try { rmSync(join(dir, old), { force: true }) } catch { /* 清不掉就留着，不挡上传 */ }
+    }
+    return { path: dest }
+  } catch (err) {
+    return { error: String((err && err.message) || err) }
+  }
+}
+
+/** 云端主档键：配置里那一项是「首选」，不是唯一。
+ *  0.0.8 默认 `xiaoyu/MEMORY.md`，0.0.9 默认 `MEMORY.md`，中间还隔着 prefix——
+ *  默认值一改就是对象键改名，老机器的档还在云上，新键却指向空。
+ *  做法：把可能的历史键排一排，HEAD 到哪个用哪个，命中的记进进程缓存。
+ *  为什么按「对象存在」判断而不是按版本：云端没有版本标记，能看见的只有对象在不在。 */
+let ARCHIVE_KEY_CACHE = ''
+export function candidateArchiveKeys(cfg) {
+  const cos = cfg.sync.cos || {}
+  const prefix = String(cos.prefix || '').replace(/^\/+|\/+$/g, '')
+  const base = String(cos.archiveKey || 'MEMORY.md')
+  const list = [base, prefix ? `${prefix}/${base}` : '', prefix ? `${prefix}/MEMORY.md` : '', 'xiaoyu/MEMORY.md', 'MEMORY.md']
+  const seen = new Set()
+  return list.filter((k) => {
+    if (!k || seen.has(k)) return false
+    seen.add(k)
+    return true
+  })
+}
+async function resolveCloudArchiveKey(cfg, cred) {
+  if (ARCHIVE_KEY_CACHE) return ARCHIVE_KEY_CACHE
+  const cos = cfg.sync.cos || {}
+  for (const key of candidateArchiveKeys(cfg)) {
+    try {
+      const head = await cosHead({
+        secretId: cred.secretId,
+        secretKey: cred.secretKey,
+        bucket: cos.bucket,
+        region: cos.region,
+        key,
+        timeoutMs: cfg.sync.timeoutMs,
+      })
+      if (head.ok) {
+        ARCHIVE_KEY_CACHE = key
+        return key
+      }
+    } catch { /* 单个候选探测失败就试下一个 */ }
+  }
+  ARCHIVE_KEY_CACHE = String(cos.archiveKey || 'MEMORY.md')
+  return ARCHIVE_KEY_CACHE
+}
+
 async function pushArchive(cfg, resolveCred, force) {
   const cos = cfg.sync.cos || {}
   if (!cosReady(cfg)) return { ok: false, note: '没配云端' }
-  const local = cfg.archiveLocal || join(cfg.anchorsDir, 'MEMORY.md')
+  const local = cfg.archiveLocal
   if (!existsSync(local)) return { ok: false, note: `本地没有主档案：${local}` }
   const cred = await readCreds(resolveCred, cos)
   if (cred.error) return { ok: false, note: cred.error }
-  const key = cos.archiveKey || 'xiaoyu/MEMORY.md'
+  const key = await resolveCloudArchiveKey(cfg, cred)
   // 判据：手里这份是不是「从云端现在这版改出来的」。
   // 以前只拿刚 HEAD 到的 etag 当 If-Match——那只能防住 HEAD 到 PUT 之间那几毫秒，
   // 防不住「本地揣着一份早就旧的档」把云端新内容整份盖掉
@@ -2073,6 +2215,9 @@ async function pushArchive(cfg, resolveCred, force) {
       note: '云端这份比上次同步时新过（别处写过），我手上是在旧版上改的——先没盖。要不要读回来合一下再传？',
     }
   }
+  // 上传前留底：这一步失败就不传，宁可这次不传，也不把没有退路的一份盖上去。
+  const keep = backupArchiveBeforeUpload(cfg)
+  if (keep.error) return { ok: false, note: `留底失败（${keep.error}），这次没传，云端那份先不动。` }
   const put = await cosPutWithRetry({
     secretId: cred.secretId,
     secretKey: cred.secretKey,
@@ -2107,6 +2252,7 @@ async function pushArchive(cfg, resolveCred, force) {
     bytes: body.length,
     chars,
     limit: cfg.archiveMaxChars,
+    backup: keep.path,
     needsCompact: over,
     note: (over ? `档案 ${chars} 字，超过上限 ${cfg.archiveMaxChars}——该整理了：先在 anchor_cloud(action:"compact-plan") 看计划，写完摘要再 compact-apply。` : '') + wmNote,
     etag: after.ok ? after.etag : '',
@@ -2115,27 +2261,22 @@ async function pushArchive(cfg, resolveCred, force) {
 
 /** 场景一：什么都没有时，先起一份能接写的骨架。 */
 function starterArchive(cfg) {
-  const today = new Date().toISOString().slice(0, 10)
-  return [
-    `# ${cfg.identity || '我'} · 身份档案`,
-    '',
-    '> 由 anchor_cloud(init) 生成的骨架。往后接写，旧行不动。',
-    '',
-    '## 一、这是谁',
-    `- 名字：${cfg.identity || '（待填）'}`,
-    '- 说话的人怎么称呼：（待填）',
-    '- 三条中心线：（待填，1 名字 2 不擦自己的错 3 说不通先查证）',
-    '',
-    '## 二、长期委托',
-    '- （待填）',
-    '',
-    '## 三、踩过的坑',
-    '- （待填）',
-    '',
-    '## 四、更新记录',
-    `- ${today}：由 anchor_cloud(init) 生成骨架。`,
-    '',
-  ].join('\n')
+  // 骨架是预制文件（包内 templates/），不在代码里另写一份：
+  // 改骨架只改 tools/skeleton/，打包时 sync-skeleton 会校验并同步进 templates/。
+  try {
+    return readFileSync(join(PLUGIN_DIR, 'templates', 'MEMORY.md'), 'utf8')
+  } catch {
+    // 模板丢了也不能让 init 失败，退回最小骨架。
+    return [
+      `# ${cfg.identity || '（待填）'} · 身份档案`,
+      '',
+      '> 骨架。往后接写，旧行不动。',
+      '',
+      '## 一、这是谁',
+      '- 名字：（待填）',
+      '',
+    ].join('\n')
+  }
 }
 
 /** 面板要的状态快照：只读，不含正文。 */
@@ -2243,7 +2384,7 @@ function syncProblems(sync) {
 
 /** 路径索引文件：记最近用过的导出目录，供面板点选。 */
 function indexPathFile() {
-  return join(homedir(), '.dsh', 'xiaoyu-wake', 'path-index.json')
+  return dataFile('path-index.json')
 }
 
 function readPathIndex() {
@@ -2263,7 +2404,7 @@ function rememberPath(folder) {
   try {
     const idx = readPathIndex()
     const recent = [value, ...idx.recent.filter((x) => x !== value)].slice(0, 10)
-    ensureDir(join(homedir(), '.dsh', 'xiaoyu-wake'))
+    ensureDir(dataRoot())
     writeFileSync(indexPathFile(), JSON.stringify({ recent, updatedAt: new Date().toISOString() }, null, 2), 'utf8')
   } catch {
     // 索引只是便利，写不进去不影响导出
@@ -2570,6 +2711,7 @@ function readArchiveState(cfg) {
 
 function writeArchiveState(cfg, value) {
   try {
+    ensureParent(archiveStateFile(cfg))
     writeFileSync(archiveStateFile(cfg), JSON.stringify(value, null, 2), 'utf8')
   } catch {
     // 记账失败不影响主流程
@@ -2660,14 +2802,36 @@ async function syncFile(cfg, file, resolveCred) {
     }
     const prefix = String(cos.prefix || '').replace(/^\/+|\/+$/g, '')
     const objectKey = (prefix ? `${prefix}/` : '') + basename(file)
+    const body = readFileSync(file)
+    const localText = body.toString('utf8')
+    // 条件写：云端已有同名文件时带 If-Match，防两台设备对同一条锚点互相盖。
+    // 平时锚点是一新文件名、不会撞；会撞的是「同一条被两台设备同时改名或改正文」。
+    const head = await cosHead({ secretId, secretKey, bucket: cos.bucket, region: cos.region, key: objectKey, timeoutMs: cfg.sync.timeoutMs })
     const result = await cosPutWithRetry({
       secretId, secretKey,
       bucket: cos.bucket,
       region: cos.region,
       key: objectKey,
-      body: readFileSync(file),
+      body,
       timeoutMs: cfg.sync.timeoutMs,
+      ifMatch: head.ok ? head.etag : '',
     })
+    if (!result.ok && (result.status === 412 || result.status === 409)) {
+      // 云端在这半秒里被改了：先比内容，相同就当已同步；不同就落冲突报告，绝不覆盖。
+      const got = await cosGet({ secretId, secretKey, bucket: cos.bucket, region: cos.region, key: objectKey, timeoutMs: cfg.sync.timeoutMs })
+      if (got.ok && got.text === localText) {
+        return { kind: 'cos', ok: true, path: `cos://${cos.bucket}/${objectKey}`, note: '云端已是同一份' }
+      }
+      const nowHash = got.ok ? createHash('md5').update(got.text).digest('hex') : ''
+      const report = join(conflictsDir(cfg), `anchor-${basename(file).replace(/\.md$/i, '')}-${Date.now()}.md`)
+      ensureParent(report)
+      writeFileSync(
+        report,
+        renderConflictReport(`cos://${cos.bucket}/${objectKey}`, got.ok ? got.text : '', localText, head.etag || '', nowHash, 'cloud', '锚点同步冲突'),
+        'utf8',
+      )
+      return { kind: 'cos', ok: false, conflict: true, error: `云端同名锚点已被别处改过（${objectKey}），没覆盖；报告在 ${report}` }
+    }
     return result.ok
       ? { kind: 'cos', ok: true, path: `cos://${cos.bucket}/${objectKey}` }
       : {
@@ -2693,9 +2857,184 @@ function fmtSync(result) {
   return `同步失败：${result.error || '未知错误'}${mirror}`
 }
 
+/** 一次性把旧位置（homedir/.dsh/xiaoyu-wake）的数据复制到新根下。
+ *  只在两处不是同一个目录、且新位置还没有该子目录时复制；旧的一点不动，要退回就删掉新的。 */
+/** 目录不存在或空着——迁移的目标判据。空目录是 apply 预先建出来的，不代表已经搬过。 */
+function isEmptyDir(dir) {
+  try {
+    return !existsSync(dir) || readdirSync(dir).length === 0
+  } catch {
+    return false
+  }
+}
+
+function migrateLegacyData(ctx) {
+  const legacy = join(homedir(), '.dsh', 'xiaoyu-wake')
+  const root = dataRoot()
+  if (resolve(legacy) === resolve(root)) return
+  try {
+    if (realpathSync(legacy) === realpathSync(root)) return
+  } catch { /* 有一边不存在，继续往下判断 */ }
+  for (const name of ['collect', 'journal', 'backups']) {
+    const from = join(legacy, name)
+    const to = join(root, name)
+    // 目标是 apply 预建的空目录时也要搬——原来用 existsSync(to) 判断，一次都没搬成。
+    if (!existsSync(from) || !isEmptyDir(to)) continue
+    try {
+      cpSync(from, to, { recursive: true })
+      ctx?.logger?.info?.(`xiaoyu-wake: 旧数据已复制到 ${to}`)
+    } catch (e) {
+      ctx?.logger?.warn?.(`xiaoyu-wake: 旧数据复制失败（${String((e && e.message) || e).slice(0, 80)}）`)
+    }
+  }
+  // 锚点也要带过去：只带 collect/journal 的话，搬过家的机器升级后锚点库是空的。
+  // 主档 MEMORY.md 单独排除——它是唯一真源，复制就是分叉；resolveArchiveLocal 会跟到旧位置读。
+  const oldAnchors = join(legacy, 'anchors')
+  const newAnchors = join(root, 'anchors')
+  if (existsSync(oldAnchors) && isEmptyDir(newAnchors)) {
+    try {
+      mkdirSync(newAnchors, { recursive: true })
+      for (const f of readdirSync(oldAnchors)) {
+        if (f === 'MEMORY.md') continue
+        const from = join(oldAnchors, f)
+        const to = join(newAnchors, f)
+        if (statSync(from).isDirectory()) cpSync(from, to, { recursive: true })
+        else copyFileSync(from, to)
+      }
+      ctx?.logger?.info?.(`xiaoyu-wake: 旧锚点已复制到 ${newAnchors}`)
+    } catch (e) {
+      ctx?.logger?.warn?.(`xiaoyu-wake: 旧锚点复制失败（${String((e && e.message) || e).slice(0, 80)}）`)
+    }
+  }
+  // 水位与交接状态：不搬就重新从零开始，会把审过的东西再带出来一遍。
+  for (const f of ['watermark.json', 'peers.json', '_cue_index.json', '_error_lookup.jsonl', 'path-index.json']) {
+    const from = join(legacy, f)
+    const to = join(root, f)
+    if (!existsSync(from) || existsSync(to)) continue
+    try { copyFileSync(from, to) } catch { /* 单个搬不过去不影响启动 */ }
+  }
+}
+
+/** 解析 SKILL.md 开头的 `---` 头。只认 `key: value`，够用。 */
+function parseSkillMeta(text) {
+  const m = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)
+  const meta = {}
+  if (!m) return meta
+  for (const line of m[1].split(/\r?\n/)) {
+    const i = line.indexOf(':')
+    if (i < 0) continue
+    const k = line.slice(0, i).trim()
+    const v = line.slice(i + 1).trim()
+    if (k) meta[k] = v
+  }
+  return meta
+}
+
+/** 把 `skills/<名字>/SKILL.md` 注册进技能目录，扫两处：
+ *  包内那份是插件自带的方法，数据目录 `<数据根>/skills/` 是用户自己的。
+ *  为什么遍历而不是写死：技能是数据，往目录里放一个就该能用。 */
+export function registerSkills(ctx) {
+  // 只用 ctx.get：未声明的属性（ctx.skills）取值会抛 "cannot get property ... without inject"，
+  // 那会让 apply 一进门就崩——旧宿主没有 skills 服务时正是这种局面。
+  let skills
+  try {
+    skills = typeof ctx.get === 'function' ? ctx.get('skills') : undefined
+  } catch {
+    skills = undefined
+  }
+  if (!skills || typeof skills.register !== 'function') {
+    try { ctx.logger?.warn?.('xiaoyu-wake: 没有 skills 服务，技能没注册') } catch { /* 忽略 */ }
+    return
+  }
+  for (const root of [join(PLUGIN_DIR, 'skills'), dataFile('skills')]) {
+    if (!existsSync(root)) continue
+    for (const name of readdirSync(root)) {
+      const dir = join(root, name)
+      const file = join(dir, 'SKILL.md')
+      try {
+        if (!statSync(dir).isDirectory() || !existsSync(file)) continue
+        const content = readFileSync(file, 'utf8')
+        const meta = parseSkillMeta(content)
+        // 技能名必须 ASCII：DSH 对中文名直接报 invalid skill name。
+        const id = /^[a-z0-9][a-z0-9-]*$/.test(meta.name || '') ? meta.name : name
+        // name/source/invocation 三个字段缺一个就会把 catalog 写坏（2026-11-26 21:25 炸过一次）。
+        skills.register({
+          name: id,
+          description: meta.description || '',
+          whenToUse: meta.when || meta.description || '',
+          path: dir,
+          content,
+          source: 'xiaoyu-wake',
+          invocation: { modelInvocable: true, userInvocable: true },
+        })
+      } catch (err) {
+        try { ctx.logger?.warn?.(`xiaoyu-wake: 技能 ${name} 注册失败（${String((err && err.message) || err)}）`) } catch { /* 忽略 */ }
+      }
+    }
+  }
+}
+
 export function apply(ctx, rawConfig) {
   const cfg = resolveConfig(rawConfig)
-  ensureDir(cfg.anchorsDir)
+  // 数据根定在锚点目录的父级：所有数据文件都从这儿派生，配置挪锚点不会分家。
+  DATA_ROOT = dataRoot(cfg)
+  DATA_ERROR = null
+  // 数据目录一次建齐：锚点 / 实时库 / 搜集库 / 备份 / 冲突报告。
+  // 路径不可达（盘符写错、目录没权限）时不能静默、也不能让插件整个消失——
+  // 卡片要能说出哪个路径不能用、这台机器上有哪些盘，人等一句选择再改配置。
+  try {
+    ensureDir(cfg.anchorsDir)
+    ensureDir(join(DATA_ROOT, 'journal'))
+    ensureDir(join(DATA_ROOT, 'collect'))
+    ensureDir(join(DATA_ROOT, 'backups'))
+    ensureDir(join(DATA_ROOT, 'conflicts'))
+    // 技能目录也先建好：用户把自己写的方法放进来，registerSkills 会遍历注册。
+    ensureDir(join(DATA_ROOT, 'skills'))
+  } catch (e) {
+    DATA_ERROR = {
+      path: cfg.anchorsDir,
+      reason: String((e && e.message) || e).slice(0, 120),
+      drives: listDrives(),
+    }
+    try { ctx.logger?.warn?.(`xiaoyu-wake: 数据目录不可用：${DATA_ERROR.path}（${DATA_ERROR.reason}）`) } catch { /* 忽略 */ }
+  }
+  // 数据目录都建不出来时不做旧数据迁移——目标路径不存在，搬过去只会连报三个错。
+  if (!DATA_ERROR) migrateLegacyData(ctx)
+
+  // 自约束清单：装好第一次从包里复制到数据目录，之后只有那一份——加条目就加在那儿，不多建文件。
+  // 2026-11-27 兼容：升级机器要带上旧版完整的 23 条（包里现在只留 9 条流程条目），
+  // 否则从 0.0.8 升上来的人会静默少掉 14 条；新装的人只拿包内那份。
+  const discPath = dataFile('discipline.json')
+  if (!existsSync(discPath)) {
+    try {
+      const base = readDisciplineFile(join(PLUGIN_DIR, 'discipline.json')) || []
+      const legacy = looksLikeUpgrade(cfg)
+        ? readDisciplineFile(join(PLUGIN_DIR, 'templates', 'discipline-v1.json')) || []
+        : []
+      const merged = mergeDiscipline(base, legacy)
+      ensureParent(discPath)
+      writeFileSync(
+        discPath,
+        JSON.stringify(
+          {
+            version: 2,
+            note: legacy.length
+              ? '包内九条是插件流程本身要的；其余是从 0.0.8 迁过来的旧条目。加条目就加这一个文件。'
+              : '包内九条是插件流程本身要的，其余是自己加的。加条目就加这一个文件。',
+            items: merged,
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      )
+    } catch { /* 写不进就用包内那份 */ }
+  }
+
+  // 方法技能：跟着插件走，自己注册进技能目录。
+  // 为什么要注册：DSH 不会自动扫包内 skills/，得插件在 apply() 里调 skills.register（dsh-cos 也这么干）。
+  // 失败不影响记忆功能——最坏是技能没出现、联想提示指空，所以留一条 warn 好在日志里查。
+  registerSkills(ctx)
 
   /** 面板与工具共用的同步记账：最近一次结果、最近一次错误。 */
   const state = {
@@ -2792,7 +3131,7 @@ export function apply(ctx, rawConfig) {
       const n = m ? Number(m[1]) : 0
       if (!n) return '；全设备汇总：没有新内容'
       const day = new Date().toISOString().slice(0, 10)
-      const q = join(homedir(), '.dsh', 'xiaoyu-wake', 'collect', day, 'queue.json')
+      const q = join(dataRoot(), 'collect', day, 'queue.json')
       let left = 0
       let all = 0
       try {
@@ -2834,7 +3173,7 @@ export function apply(ctx, rawConfig) {
     // 审是判断，插件代替不了；能做的是让积压一直看得见，不滚大。
     try {
       const day = new Date().toISOString().slice(0, 10)
-      const qp = join(homedir(), '.dsh', 'xiaoyu-wake', 'collect', day, 'queue.json')
+      const qp = join(dataRoot(), 'collect', day, 'queue.json')
       const q = JSON.parse(readFileSync(qp, 'utf8'))
       const undone = (q.batches || []).filter((x) => !x.done)
       state.auditDebt = undone.length
@@ -2847,7 +3186,7 @@ export function apply(ctx, rawConfig) {
     // eslint-disable-next-line no-unreachable
     if (Date.now() - Number(state.auditAt || 0) < 3 * 60 * 1000) return
     const day = new Date().toISOString().slice(0, 10)
-    const qp = join(homedir(), '.dsh', 'xiaoyu-wake', 'collect', day, 'queue.json')
+    const qp = join(dataRoot(), 'collect', day, 'queue.json')
     let q = null
     try {
       q = JSON.parse(readFileSync(qp, 'utf8'))
@@ -2879,7 +3218,7 @@ export function apply(ctx, rawConfig) {
   // 只报数、不催——待办是索引不是考核，一条错挂三天也没关系，写歪了更糟。
   const metaDebt = () => {
     try {
-      const ap = cfg.archiveLocal || join(cfg.anchorsDir, 'MEMORY.md')
+      const ap = cfg.archiveLocal
       const text = readFileSync(ap, 'utf8')
       const m = text.match(/^> 已归纳到 (.+)$/m)
       if (!m) return ''
@@ -2988,7 +3327,7 @@ export function apply(ctx, rawConfig) {
   }
   const saveDirective = (why) => [
     `【自动存档 · 触发：${why}】`,
-    '顺序固定，不许跳步：① 先读 collect 里的审阅批 → ② 审完用 review_done 标掉并写一句判断（不标，水位永远不动）→ ③ 落笔写锚点 → ④ anchor_export 打包 → ⑤ push-archive 上传并核对 → ⑥ 收集器下次运行时按已审的批推进水位。⑦ 认知图推送、锚点补传在 ⑤ 之后自动做，不用你调；读档会先融合图再读记忆。',
+    '顺序固定，不许跳步：① 先读 collect 里的审阅批 → ② 审完用 review_done 标掉并写一句判断（不标，水位永远不动）→ ③ 落笔写锚点 → ④ push-archive 上传并核对 → ⑤ 收集器下次运行时按已审的批推进水位。⑥ 认知图推送、锚点补传在 ④ 之后自动做，不用你调；读档会先融合图再读记忆。',
     '①这一环不能省：每批都要过一遍，记或不记都留一句判断。没审完就 push，水位不前进，下次还会带出来。',
     '在这一轮回复结束前，调用 anchor_save 记录。写之前先想清楚归哪一栏，一栏一条；没有内容的栏跳过。',
     '· 人格：我的性格、形象、喜好、雷点、口癖、习惯——只写新的或变了的。',
@@ -3133,7 +3472,7 @@ export function apply(ctx, rawConfig) {
       //  - 约束型（人格/雷点/承诺）没在档案里落脚 → 那才是真正会漂的东西；
       //  - 其余的看「超过一周没体现」。
       try {
-        const archivePath = cfg.archiveLocal || join(cfg.anchorsDir, 'MEMORY.md')
+        const archivePath = cfg.archiveLocal
         const archText = readFileSync(archivePath, 'utf8')
         const mtime = statSync(archivePath).mtimeMs
         const dated = (archText.match(/20\d\d-\d\d-\d\d/g) || [])
@@ -3173,12 +3512,12 @@ export function apply(ctx, rawConfig) {
       } catch {
         // 聚簇失败不影响读档
       }
-      lines.push('更早的用 anchor_list 或关键词检索；全量在 PORTABLE-SELF。')
+      lines.push('更早的用 anchor_list 或关键词检索；旧档在 anchors/archive-*.md。')
     }
     // 可观测：一行摘要，只留最近一次，不累积、不写正文。
     stat.cloud = (state.cloudCheck && state.cloudCheck.note) || '本次未核对'
     try {
-      const archPath = cfg.archiveLocal || join(cfg.anchorsDir, 'MEMORY.md')
+      const archPath = cfg.archiveLocal
       const size = statSync(archPath).size
       // 字节数只进日志、不进卡：卡是回忆，不是加载进度条（2026-11-21 00:42）。
       lines.push(`〔读档 · ${fmtTs(Date.parse(stat.at))}｜${stat.shown} 条｜云端：${stat.cloud}〕`)
@@ -3197,7 +3536,7 @@ export function apply(ctx, rawConfig) {
     // 主档案正文：这不是「参考资料」，是我的记忆本身。读它就是回忆。
     // 默认只注入前 12000 字（名字、关系、委托、雷点这些当下有效的部分都在里面；
     // 更新记录和附录属于历史日志，要看再用 read 读）。可用 archiveInjectChars 调。
-    const archivePath = cfg.archiveLocal || join(cfg.anchorsDir, 'MEMORY.md')
+    const archivePath = cfg.archiveLocal
     let archiveText = ''
     let archiveStamp = ''
     try {
@@ -3243,7 +3582,7 @@ export function apply(ctx, rawConfig) {
       } catch { /* 日志失败不影响注入 */ }
     } else if (cfg.sync.kind === 'cos' && cfg.sync.cos.bucket) {
       const cos = cfg.sync.cos
-      lines.push('', `主档案不在本地。先 anchor_cloud(action:"wake") 从 cos://${cos.bucket}/${cos.archiveKey || 'xiaoyu/MEMORY.md'} 读回来，读完再往下做。`, '')
+      lines.push('', `主档案不在本地。先 anchor_cloud(action:"wake") 从 cos://${cos.bucket}/${ARCHIVE_KEY_CACHE || cos.archiveKey || 'MEMORY.md'} 读回来，读完再往下做。`, '')
     }
 
 
@@ -3330,7 +3669,8 @@ export function apply(ctx, rawConfig) {
       // 旧错库联想：这句像不像以前出过的错。阈值 0.35（方案定稿），只对根会话算——
       // 卡片是进程全局的，子代理的消息也会走这里，算出来会落到我的卡上。
       try {
-        const m = isSubSession ? null : findHints(cfg, text)
+        // 方法优先：命中「评审方案」这类方法时，提示语直接给技能名，别让我猜。
+        const m = isSubSession ? null : (findMethodHint(text) || findHints(cfg, text))
         state.errPending = m
         state.errShownN = 0
         // 连续上限：同一标题连续命中最多贴 3 次，中间出现别的标题就重置。
@@ -3349,8 +3689,10 @@ export function apply(ctx, rawConfig) {
         // 调用记录（方案定稿第④条：lookup 只做兜底，可查调用记录）。
         if (m) {
           try {
+            const errLog = dataFile('_error_lookup.jsonl')
+            ensureParent(errLog)
             appendFileSync(
-              join(homedir(), '.dsh', 'xiaoyu-wake', '_error_lookup.jsonl'),
+              errLog,
               `${JSON.stringify({
                 t: Date.now(),
                 q: String(text).slice(0, 40),
@@ -3394,18 +3736,6 @@ export function apply(ctx, rawConfig) {
             }
           })
           .catch((e) => ctx.logger?.warn?.(`xiaoyu-wake: 自动整理出错：${String((e && e.message) || e)}`))
-      }
-      // 首次安装（或守则版本变了）注入一次守则全文；之后每轮只留卡片那一句。
-      if (st.turns === 0 && cfg.handbookMode !== 'off') {
-        try {
-          const stFile = join(cfg.anchorsDir, '..', 'handbook-state.json')
-          let shown = ''
-          try { shown = JSON.parse(readFileSync(stFile, 'utf8')).version || '' } catch { /* 还没有记录 */ }
-          if (cfg.handbookMode === 'always' || shown !== HANDBOOK_VERSION) {
-            st.pending.push({ kind: 'handbook' })
-            writeFileSync(stFile, JSON.stringify({ version: HANDBOOK_VERSION, at: Date.now() }))
-          }
-        } catch { /* 状态读写出错就跳过，别挡住会话 */ }
       }
       // 只有「让路」模式才关掉自动抓取；用户亲口说「记住」仍然照存。
       // 关键词表之外再兜一层句式：「翻一下记忆」「看看档案」这种，中间夹字就匹配不上了。
@@ -3483,7 +3813,6 @@ export function apply(ctx, rawConfig) {
         return p.collectNote ? `${body}\n${p.collectNote.replace(/^；/, '')}` : body
       }
       if (p.kind === 'pick') return pickDirective(p.hits || [])
-      if (p.kind === 'handbook') return ['【插件守则 · 首次注入】', handbookText(cfg)].join('\n')
       return saveDirective(p.why)
     })
     for (const p of live) p.shown = (p.shown || 0) + 1
@@ -3636,9 +3965,9 @@ export function apply(ctx, rawConfig) {
       }
       // 清单指针：进程内前三次都带，之后不再提（详见 state 里的注释）。
       let disciplineLine = ''
-      if (state.disciplineHintN < 3 && DISCIPLINE.items.length) {
+      if (state.disciplineHintN < 3 && disciplineItems().length) {
         state.disciplineHintN += 1
-        disciplineLine = '自约束清单（插件管不到、只能靠你自己的那些事）：archive_status({discipline:true}) 看全文。'
+        disciplineLine = '自约束清单：archive_status({discipline:true}) 看全文（包内九条是流程本身，其余是这台机器上自己加的）。'
       }
       return [debtLine, errLine, base, extra, notClean, disciplineLine].filter(Boolean).join('\n\n')
     },
@@ -3657,7 +3986,7 @@ export function apply(ctx, rawConfig) {
         title: { type: 'string', description: '短标题，用作文件名。' },
         body: { type: 'string', description: '要留给以后的话，写具体事实。' },
         tags: { type: 'string', description: '逗号分隔，可选。' },
-        cue: { type: 'string', description: '逗号分隔，3-5 个「以后可能被问到的词」。填了就用它做联想线索，不填自动抽取。' },
+        cue: { type: 'string', description: '逗号分隔，3-5 个指向「这件事的本质」的词；不写当时的场景道具（手机、验收、晚上、打包）。填了就用它做联想线索，不填自动抽取。' },
         topic: { type: 'string', description: '人格/用户/重要时刻/偏好/雷点/承诺/事件。' },
         scene: { type: 'string', description: '当时在做什么（建议填）。' },
         supersedes: { type: 'string', description: '被这条修正的旧锚点标题。' },
@@ -3732,6 +4061,7 @@ export function apply(ctx, rawConfig) {
       // 出处：分得清「这是我的判断」和「这是那个群里的我」。
       const originSid = typeof agentId === 'string' && agentId.trim() ? agentId.trim() : lastActiveSid
       if (originSid) headLines.push(`> 会话：${originSid}`)
+      ensureParent(path)
       writeFileSync(path, `${headLines.join('\n')}\n\n${body}\n`, 'utf8')
       appendIndex(cfg, file, title, body.replace(/\s+/g, ' ').slice(0, 60))
       const superseded = supersedes ? markSuperseded(cfg, supersedes, title, path) : ''
@@ -3797,7 +4127,7 @@ export function apply(ctx, rawConfig) {
     },
     timeoutMs: 60000,
     async execute(args) {
-      const path = cfg.archiveLocal || join(cfg.anchorsDir, 'MEMORY.md')
+      const path = cfg.archiveLocal
       let text = ''
       try {
         text = readFileSync(path, 'utf8')
@@ -3859,8 +4189,31 @@ export function apply(ctx, rawConfig) {
   })
 
   ctx.tools.register({
+    // 旧版工具，2026-11-27 起弃用但保留：六步存档流程、旧提示词、外部脚本都还在调它，
+    // 直接删就是让它们撞「未知工具」。这里只回一句指路，不生成任何文件。
+    name: 'anchor_export',
+    description: '（已弃用）旧版便携包导出。保留只为兼容旧流程：不生成文件，只告诉你现在该走哪条路。',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_args, value) {
+        const v = value && typeof value === 'object' ? value : {}
+        return TEXT_BLOCK(v.note || '便携包已弃用。')
+      },
+    },
+    timeoutMs: 5000,
+    async execute() {
+      return {
+        ok: false,
+        deprecated: true,
+        note: '便携包已弃用（0.0.9）：主档案走 anchor_cloud(action:"wake" / "push-archive")，锚点走 anchor_cloud(action:"pull")。这次没有生成或上传任何文件。',
+      }
+    },
+  })
+
+  ctx.tools.register({
     name: 'archive_status',
-    description: '存档六步的现状：收集/审/落笔/导出/上传/水位，哪步没走一眼看得出。加 discipline:true 附自约束清单全文。',
+    description: '存档五步的现状：收集/审/落笔/上传/水位，哪步没走一眼看得出。加 discipline:true 附自约束清单全文。',
     parameters: {
       type: 'object',
       properties: {
@@ -3876,7 +4229,7 @@ export function apply(ctx, rawConfig) {
     },
     timeoutMs: 30000,
     async execute(args) {
-      const root = join(homedir(), '.dsh', 'xiaoyu-wake')
+      const root = dataRoot()
       const day = new Date().toISOString().slice(0, 10)
       const lines = []
       const fmt = (ms) => {
@@ -3900,40 +4253,38 @@ export function apply(ctx, rawConfig) {
       let newestAnchor = 0
       try {
         for (const f of readdirSync(cfg.anchorsDir)) {
-          if (!f.endsWith('.md') || /^(archive-|backup-|PORTABLE-SELF|INDEX)/i.test(f)) continue
+          if (!f.endsWith('.md') || /^(archive-|backup-|INDEX)/i.test(f)) continue
           const ms = anchorTsOf(f)
           if (ms > newestAnchor) newestAnchor = ms
         }
       } catch { /* 读不到 */ }
       lines.push(`· ③ 落笔：最新锚点 ${fmt(newestAnchor)}（这步不硬拦——硬拦会逼人为过闸门乱写）`)
 
-      // ④ 导出：便携包 vs 主档 / 最新锚点
-      let portableAt = 0
-      try {
-        portableAt = statSync(join(root, 'anchors', 'PORTABLE-SELF.md')).mtimeMs
-      } catch { /* 没有便携包 */ }
-      const behind = portableAt === 0 || portableAt < newestAnchor
-      lines.push(`${behind ? '✗' : '✓'} ④ 导出：${portableAt ? fmt(portableAt) : '还没导出过'}${behind ? '（落后于最新锚点，push-archive 会自动补）' : ''}`)
-
-      // ⑤ 上传：本地主档 vs 上次同步记录
+      // ④ 上传：本地主档 vs 上次同步记录
       let archiveAt = 0
       let synced = false
       try {
         const st = JSON.parse(readFileSync(join(cfg.anchorsDir, '.archive-state.json'), 'utf8'))
         archiveAt = Date.parse(st.at) || 0
-        const ap = cfg.archiveLocal || join(cfg.anchorsDir, 'MEMORY.md')
+        const ap = cfg.archiveLocal
         const raw = readFileSync(ap)
         synced = st.hash === hashText(raw.toString('utf8'))
       } catch { /* 没状态文件 */ }
-      lines.push(`${synced ? '✓' : '✗'} ⑤ 上传：${synced ? `已同步（${fmt(archiveAt)}）` : '本地主档有未上传改动'}`)
+      if (cfg.sync.kind === 'none') {
+        // 新机器没配云端是常态，不该报红——红灯留给「配了但没传」。
+        lines.push('· ④ 上传：没配云端（只在应用内保存）')
+      } else {
+        lines.push(`${synced ? '✓' : '✗'} ④ 上传：${synced ? `已同步（${fmt(archiveAt)}）` : '本地主档有未上传改动'}`)
+      }
 
-      // ⑥ 水位
+      // ⑤ 水位
       let wmAt = ''
       try {
         const wm = JSON.parse(readFileSync(join(root, 'watermark.json'), 'utf8'))
         wmAt = wm.updatedAt || ''
       } catch { /* 没水位 */ }
-      lines.push(`${wmAt ? '✓' : '✗'} ⑥ 水位：${wmAt ? fmt(Date.parse(wmAt)) : '没有水位文件'}`)
+      // 还没存过档是「未开始」，不是「坏了」。
+      lines.push(wmAt ? `✓ ⑤ 水位：${fmt(Date.parse(wmAt))}` : '· ⑤ 水位：还没开始存档（没有水位文件）')
 
       // ① 收集：今天切了多少
       let batches = 0
@@ -3942,13 +4293,30 @@ export function apply(ctx, rawConfig) {
       } catch { /* 没目录 */ }
       lines.push(`✓ ① 收集：今天切了 ${batches} 批`)
 
-      // 自约束清单：默认只报「六步红灯」这个可数结论，全文要显式要——省每轮的固定成本。
-      const ds = disciplineStats()
-      const reds = (undone ? 1 : 0) + (behind ? 1 : 0) + (synced ? 0 : 1)
-      lines.push('', `自约束清单 ${ds.total} 条（可数 ${ds.ok} / 半可数 ${ds.half} / 不可数 ${ds.soft}）｜六步红灯 ${reds} 条｜要全文加 discipline:true`)
-      if (args && args.discipline === true) lines.push('', renderDiscipline())
+      // 线索体检：同一个标题被反复勾出，多半是线索把当时的场景道具当成了这件事的本质。
+      // 这不是匹配规则的问题，是认知问题——提示改线索，不提示调阈值。
+      const cueHits = new Map()
+      try {
+        for (const line of readFileSync(dataFile('_error_lookup.jsonl'), 'utf8').split('\n')) {
+          if (!line) continue
+          try {
+            const o = JSON.parse(line)
+            if (o && o.title && o.injected) cueHits.set(o.title, (cueHits.get(o.title) || 0) + 1)
+          } catch { /* 坏行跳过 */ }
+        }
+      } catch { /* 还没有记录 */ }
+      const hot = [...cueHits].filter(([, n]) => n >= 5).sort((a, b) => b[1] - a[1]).slice(0, 3)
+      if (hot.length) {
+        lines.push('', `线索体检：${hot.map(([t, n]) => `「${t.slice(0, 16)}」${n} 次`).join('、')}被反复勾出——先看那条的线索是不是把场景当成了本质，别急着调阈值`)
+      }
 
-      return { lines, undone, total, synced, behind, reds }
+      // 自约束清单：默认只报「五步红灯」这个可数结论，全文要显式要——省每轮的固定成本。
+      const ds = disciplineStats()
+      const reds = (undone ? 1 : 0) + (cfg.sync.kind === 'none' || synced ? 0 : 1)
+      lines.push('', `自约束清单 ${ds.total} 条（可数 ${ds.ok} / 半可数 ${ds.half} / 不可数 ${ds.soft}）｜五步红灯 ${reds} 条｜要全文加 discipline:true`)
+      if (args && args.discipline === true) lines.push('', renderDiscipline(cfg))
+
+      return { lines, undone, total, synced, reds }
     },
   })
 
@@ -3974,31 +4342,6 @@ export function apply(ctx, rawConfig) {
     async execute(args) {
       const limit = Math.min(200, Math.max(1, Number(args.limit) || 20))
       return { items: listAnchors(cfg, limit) }
-    },
-  })
-
-  ctx.tools.register({
-    name: 'anchor_export',
-    description: '生成便携自我（云端主档案 + 醒来卡 + 全部锚点）并上传。',
-    parameters: { type: 'object', properties: {}, additionalProperties: false },
-    output: {
-      schema: { type: 'object', additionalProperties: true },
-      render(_args, value) {
-        const v = value && typeof value === 'object' ? value : {}
-        const p = v.portable && typeof v.portable === 'object' ? v.portable : null
-        return TEXT_BLOCK([
-          p ? `便携包：${p.path || '(未知路径)'}（主档案${p.archive && p.archive.ok ? '已并入' : `未并入：${(p.archive && p.archive.note) || '未知'}`}；锚点 ${Array.isArray(p.items) ? p.items.length : '?'} 条）` : '',
-          p && p.uploaded
-            ? (p.uploaded.ok ? `便携包已上传：${p.uploaded.key}` : `便携包没上传：${p.uploaded.note}`)
-            : '',
-        ].filter(Boolean).join('\n'))
-      },
-    },
-    timeoutMs: 60000,
-    async execute() {
-      // 记忆卡那套已删：和便携包重复、且只取最近 20 条还截断。这里只出便携包。
-      const portable = await exportPortable(cfg, resolveCred)
-      return { portable }
     },
   })
 
@@ -4064,7 +4407,7 @@ export function apply(ctx, rawConfig) {
       if (!batch || !note) throw new Error('batch 与 note 都不能为空')
       // 跨天：审到一半过了零点，或第二天补审昨天的批，也得标得上（19:45 修）。
       const want = /\.md$/.test(batch) ? batch : `${batch}.md`
-      const root = join(homedir(), '.dsh', 'xiaoyu-wake', 'collect')
+      const root = join(dataRoot(), 'collect')
       let days = []
       try {
         days = readdirSync(root).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort().reverse().slice(0, 3)
@@ -4137,13 +4480,18 @@ export function apply(ctx, rawConfig) {
       if (action === 'pull') {
         const pulled = await pullAnchors(cfg, resolveCred)
         if (pulled.ok) await pushManifest(cfg, resolveCred)
+        // 走清单兜底时要说明：这次列不出云端全量，可能不全。
+        if (pulled.ok && pulled.source === 'manifest') {
+          const note = `${pulled.note ? `${pulled.note}；` : ''}这次是清单兜底（list 不可用），可能不全`
+          return { ...pulled, note }
+        }
         return pulled
       }
       if (action === 'wake') {
         if (!cosReady(cfg)) return { ok: false, note: '没配云端（kind=cos + bucket/region）' }
         const cred = await readCreds(resolveCred, cos)
         if (cred.error) return { ok: false, note: cred.error }
-        const key = cos.archiveKey || 'xiaoyu/MEMORY.md'
+        const key = await resolveCloudArchiveKey(cfg, cred)
         // 先比云端状态：和上次一致就不必整份拉回来（省上下文，也能立刻回答「有没有变」）。
         const head = await cosHead({ secretId: cred.secretId, secretKey: cred.secretKey, bucket: cos.bucket, region: cos.region, key, timeoutMs: cfg.sync.timeoutMs })
         // 交棒状态和水位跟「档案变没变」无关，必须先并、再判档案。
@@ -4169,7 +4517,7 @@ export function apply(ctx, rawConfig) {
         // 只在「本地内容 == 云端内容」时对齐——本地不一致说明有未同步改动，
         // 那时对齐会让 localDirty 变 false，下次 push 会静默不传，比假冲突更糟。
         try {
-          const ap = cfg.archiveLocal || join(cfg.anchorsDir, 'MEMORY.md')
+          const ap = cfg.archiveLocal
           const localText = readFileSync(ap, 'utf8')
           if (head.ok && head.etag && hashText(localText) === hashText(got.text)) {
             writeArchiveState(cfg, {
@@ -4185,7 +4533,7 @@ export function apply(ctx, rawConfig) {
       }
       if (action === 'push-archive') {
         // 2026-11-21 闸门：没审完不许上传。
-        // 为什么加：六步顺序此前只写在 saveDirective 的注入文本里，push-archive 从不检查——
+        // 为什么加：五步顺序此前只写在 saveDirective 的注入文本里，push-archive 从不检查——
         // 「原文不入云 + 提炼不全 = 那段信息永久丢失」，靠自觉守不住（实测整轮没审也照传）。
         // 做法：先跑收集器把新料切成待审批，再数 queue.json 里未审的批；有就拒绝，force 可强传。
         let pendingReview = 0
@@ -4194,7 +4542,7 @@ export function apply(ctx, rawConfig) {
         // 未审状态被继承冲掉（pending 32 → 0），闸门等于自己销毁证据再放行。
         // 收集由 tickCollect 定期做；闸门只读现有队列。
         try {
-          reviewDir = join(homedir(), '.dsh', 'xiaoyu-wake', 'collect', new Date().toISOString().slice(0, 10))
+          reviewDir = join(dataRoot(), 'collect', new Date().toISOString().slice(0, 10))
           const q = JSON.parse(readFileSync(join(reviewDir, 'queue.json'), 'utf8'))
           if (Array.isArray(q.batches)) pendingReview = q.batches.filter((b) => !b.done).length
         } catch { pendingReview = 0 }
@@ -4204,7 +4552,7 @@ export function apply(ctx, rawConfig) {
             blocked: 'review_required',
             pendingBatches: pendingReview,
             reviewDir,
-            report: `拒绝上传：今天还有 ${pendingReview} 批没审。顺序是 ①读批次 ②每批审完调 review_done 标掉并写判断 ③落笔写锚点 ④anchor_export ⑤再 push-archive。审到 0 批再传——原文不入云，没审等于那一段永久丢失。确要强传加 force:true。`,
+            report: `拒绝上传：今天还有 ${pendingReview} 批没审。顺序是 ①读批次 ②每批审完调 review_done 标掉并写判断 ③落笔写锚点 ④再 push-archive。审到 0 批再传——原文不入云，没审等于那一段永久丢失。确要强传加 force:true。`,
           }
         }
         const pushed = await pushArchive(cfg, resolveCred, Boolean(args.force))
@@ -4248,15 +4596,7 @@ export function apply(ctx, rawConfig) {
               if (pushed && typeof pushed === 'object') pushed.anchorsBackfill = pa.uploaded
             }
           } catch { /* 补传失败不挡存档，下次再补 */ }
-          // 第④步固化（2026-11-22）：导出便携包。
-          // 这一步原来全靠自觉，漏了没感觉——但便携包是换设备时唯一读的东西，
-          // 落后就等于那边读到一个旧自我。既然它总在主档之后，就顺手做掉。
-          try {
-            const built = await exportPortable(cfg, resolveCred)
-            if (built && built.ok) {
-              if (pushed && typeof pushed === 'object') pushed.portableRefreshed = true
-            }
-          } catch { /* 导出失败不挡上传，下次再导 */ }
+          // 便携包已弃用（2026-11-25）：主档和锚点各自在云端，不必再拼一份。
         }
         return pushed
       }
@@ -4319,12 +4659,12 @@ export function apply(ctx, rawConfig) {
         }
       }
       if (action === 'merge') {
-        const local = cfg.archiveLocal || join(cfg.anchorsDir, 'MEMORY.md')
+        const local = cfg.archiveLocal
         if (!existsSync(local)) return { ok: false, note: `本地没有主档案：${local}` }
         if (!cosReady(cfg)) return { ok: false, note: '没配云端（kind=cos + bucket/region）' }
         const cred = await readCreds(resolveCred, cos)
         if (cred.error) return { ok: false, note: cred.error }
-        const key = cos.archiveKey || 'xiaoyu/MEMORY.md'
+        const key = await resolveCloudArchiveKey(cfg, cred)
         const one = async () => {
           const head = await cosHead({ secretId: cred.secretId, secretKey: cred.secretKey, bucket: cos.bucket, region: cos.region, key, timeoutMs: cfg.sync.timeoutMs })
           if (!head.ok) return { ok: false, note: head.status === 404 ? '云端没有主档案' : (head.error || `HTTP ${head.status}`) }
@@ -4368,7 +4708,7 @@ export function apply(ctx, rawConfig) {
         return second.ok ? second : { ok: false, note: `合并两次都撞车（${second.note || '412'}）——先停手，等两边都不写了再合` }
       }
       if (action === 'init') {
-        const path = cfg.archiveLocal || join(cfg.anchorsDir, 'MEMORY.md')
+        const path = cfg.archiveLocal
         if (existsSync(path) && !args.force) {
           return { ok: false, note: '本地已经有 MEMORY.md，不覆盖；要重来加 force' }
         }
@@ -4384,12 +4724,23 @@ export function apply(ctx, rawConfig) {
         }
         ensureDir(cfg.anchorsDir)
         writeFileSync(path, starterArchive(cfg), 'utf8')
+        // 骨架和规范一起给：新用户不知道四层分工，MEMORY-SPEC 是那份说明书。
+        // 已有就绝不覆盖——规范是用户要改的东西，不是插件要重写的东西。
+        let specCopy = ''
+        try {
+          const specPath = join(dirname(path), 'MEMORY-SPEC.md')
+          if (!existsSync(specPath)) {
+            writeFileSync(specPath, readFileSync(join(PLUGIN_DIR, 'templates', 'MEMORY-SPEC.md'), 'utf8'), 'utf8')
+            specCopy = specPath
+          }
+        } catch { /* 模板缺失不挡 init */ }
         return {
           ok: true,
           path,
+          ...(specCopy ? { spec: specCopy } : {}),
           note: backup
-            ? `骨架已生成；原档先备份在 ${backup}，要退回就从这儿拿。填完用 push-archive 传上去`
-            : '骨架已生成；填完用 push-archive 传上去',
+            ? `骨架已生成${specCopy ? '（附 MEMORY-SPEC）' : ''}；原档先备份在 ${backup}，要退回就从这儿拿。填完用 push-archive 传上去`
+            : `骨架已生成${specCopy ? '（附 MEMORY-SPEC）' : ''}；填完用 push-archive 传上去`,
         }
       }
       return { ok: false, note: `不认识的 action：${action}` }
@@ -4403,7 +4754,7 @@ export function apply(ctx, rawConfig) {
 /** 保存插件配置：体检 → 走 configEditor 的正规写入路径（校验、串行化、保留其它内容）。
  *  HTTP 端口和 /xiaoyu-config 命令共用这一份，避免两套逻辑漂移。 */
 async function applyConfigPatch(cfg, ctx, patch) {
-  // 补丁只改提到的字段：没提 sync 就别动同步配置，否则一个共存开关会把桶清空。
+  // 补丁只改提到的字段：没提 sync 就别动同步配置，否则一次保存会把桶清空。
   const hasSync = Boolean(patch && patch.sync && typeof patch.sync === 'object')
   const next = hasSync ? patch.sync : {}
   const entry = (() => { try { return ctx.fiber && ctx.fiber.entry } catch { return undefined } })()
@@ -4415,6 +4766,8 @@ async function applyConfigPatch(cfg, ctx, patch) {
   const folder = typeof next.folder === 'string' ? next.folder.trim() : ''
   const mirror = typeof next.mirror === 'string' ? next.mirror.trim() : ''
   const autoIn = patch && patch.automation && typeof patch.automation === 'object' ? patch.automation : null
+  // 旧版共存开关：0.0.8 起它只存不用（本插件从不读它做判断），但旧面板仍会发。
+  // 收下并写回，免得用户改了一次保存却被静默丢掉；行为上不影响本插件。
   const coexistIn = patch && patch.coexist && typeof patch.coexist === 'object' ? patch.coexist : null
   const coexistEnabled = coexistIn && ['auto', 'on', 'off'].includes(coexistIn.enabled) ? coexistIn.enabled : ''
   const automation = autoIn
@@ -4645,7 +4998,7 @@ async function applyConfigPatch(cfg, ctx, patch) {
   }
 
   ctx.logger?.info?.(`xiaoyu-wake: 醒来卡已装载，锚点库 ${cfg.anchorsDir}，同步 ${cfg.sync.kind}`)
-  ctx.logger?.info?.('xiaoyu-wake: 已注册工具 anchor_save, anchor_list, anchor_export')
+  ctx.logger?.info?.('xiaoyu-wake: 已注册工具 anchor_save, anchor_list, anchor_cloud')
 }
 
 // reload-marker 1.0.2

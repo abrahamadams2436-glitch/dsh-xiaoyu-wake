@@ -21,7 +21,6 @@
 2. **锚点库** —— 五个锚点工具（另有 journal_log 记近事），把值得留住的时刻写成本地 Markdown（默认 `~/.dsh/xiaoyu-wake/anchors`）：
    - `anchor_save` 存一条（标题 + 正文 + topic + scene + 可选 supersedes + 可选 **cue**）
    - `anchor_list` 列最近的
-   - `anchor_export` 生成 `MEMORY-CARD.md` 与 `PORTABLE-SELF.md`，并推到配置的后端
    - `anchor_cloud` 跟云端对账：`pull` 拉缺失锚点、`push-anchors` 补传本地有而云端没有的（**同名但内容不同的旧版也会覆盖**——按 md5 比对，不只看名字在不在）、`wake` 读回主档案正文、`push-archive` 上传主档案（带冲突检查与审阅闸门）、`init` 生成第一份骨架
    - `review_done` 把一批审阅标成完成，并写下判断
 
@@ -36,7 +35,7 @@
    - `collect/<日期>/`：跨窗口采集，切成待审批。审阅是加工，按批进行。
    - `tools/find-history.mjs` 按关键词找回这些原话（默认只搜 collect，`--all` 带 anchors/journal）。
 
-5. **便携自我（`PORTABLE-SELF.md`）** —— 「空白机器读一份就够」：**云端主档案 `MEMORY.md` 全文 + 醒来卡 + 全部锚点**。主档案本身由人维护，插件只读不改，只负责拼装并传到 `cos://<bucket>/<prefix>/PORTABLE-SELF.md`。
+5. **醒来卡带主档体检** —— 每会话第一张卡上多一行：「主档 13,259 / 18,000 字，余量 4,741」。超字数或某一节超行数时，这句话直接说该整理了。数字口径与 `xiaoyu/tools/memory-check.mjs` 一致：去掉换行后的字符数。
 
 6. **导出后端**（默认 `none`）：
    - `none`：仅应用内保存
@@ -44,7 +43,7 @@
    - `cos`：直连腾讯云 COS，密钥从 DSH 凭证服务读取，不写进配置
    - 另有 `mirror`：镜像目录，任何后端都能加，导出时额外抄一份
 
-7. **审阅闸门** —— `push-archive` 之前先查当天 `collect` 队列，有未审批次就**拒绝上传**（`force: true` 可强传）。起因：六步顺序（读批次 → `review_done` → 落笔 → 导出 → 上传）以前只写在注入文本里，靠自觉守不住，实测整轮没审也照传。
+7. **审阅闸门** —— `push-archive` 之前先查当天 `collect` 队列，有未审批次就**拒绝上传**（`force: true` 可强传）。起因：五步顺序（读批次 → `review_done` → 落笔 → 上传）以前只写在注入文本里，靠自觉守不住，实测整轮没审也照传。
 
 8. **引导面板** —— 输入框下方一条可折叠的 dock 面板，两页（上手 / 配置）。状态由宿主内联进来；保存配置走命令通道。
 
@@ -105,33 +104,32 @@ plugin_manager set_plugin target="include:xiaoyu-wake" enabled=true
 ```yaml
 - id: xiaoyu-wake
   config:
-    identity: 小鱼
-    memoryHint: '用 COS 工具 list bucket xiaoyu-xxx / prefix xiaoyu/ → 下载 MEMORY.md → 读完'
-    codeword: 笨蛋
-    codewordAnswer: 在
+    identity: 随便起个名字
+    memoryHint: '用 COS 工具 list bucket <桶名> / prefix <前缀> → 下载 MEMORY.md → 读完'
+    codeword: 暗号
+    codewordAnswer: 应答
     sync:
       kind: cos
       cos:
-        bucket: xiaoyu-xxx
-        region: ap-chongqing
-        prefix: xiaoyu/anchors
-        archiveKey: xiaoyu/MEMORY.md
+        bucket: <桶名>
+        region: <地域>
+        prefix: <前缀>/
+        archiveKey: MEMORY.md
 ```
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `identity` | 空 | 名字。填了才会在卡片里说「你是 X」 |
 | `memoryHint` | 空 | 档案在哪、怎么取。一句话，越具体越好 |
-| `codeword` / `codewordAnswer` | 空 / `在` | 暗号：只喊它时该怎么答 |
-| `anchorsDir` | `~/.dsh/xiaoyu-wake/anchors` | 锚点库位置 |
+| `codeword` / `codewordAnswer` | 空 / 空 | 暗号：只喊它时该怎么答 |
+| `anchorsDir` | `$DSH_HOME/xiaoyu-wake/anchors`（默认 `~/.dsh/…`） | 锚点库位置；数据根取它的上一级 |
 | `cardMode` | `brief` | 每步带的卡：`brief` 约 160 字 / `full` 约 470 字（便携包始终用 full） |
 | `capture` | `off` | `user-messages` 时把用户消息按天落进 `anchors/_stream/` |
 | `sync.kind` | `none` | `none` / `folder` / `cos` |
 | `sync.folder` | 空 | 自定义上传目录；不存在会创建 |
 | `sync.mirror` | 空 | 镜像目录，导出时额外抄一份 |
 | `sync.timeoutMs` | `20000` | 单次上传/下载超时；COS 失败会退避重试三次 |
-| `sync.cos.archiveKey` | `xiaoyu/MEMORY.md` | 主档案在云端的 Key，打包时只读它 |
-| `sync.cos.portableKey` | `<prefix>/PORTABLE-SELF.md` | 便携包的上传位置 |
+| `sync.cos.archiveKey` | `MEMORY.md` | 主档案在云端的 Key（相对桶） |
 | `automation.saveKeywords` | 记住/记下/存档 | 命中就提示存档 |
 | `automation.loadKeywords` | 读档/翻记忆 | 命中就把最近锚点读出来注入 |
 | `automation.saveEveryTurns` | 0（关） | 每 N 轮提示一次总结 |
@@ -162,7 +160,6 @@ plugin_manager set_plugin target="include:xiaoyu-wake" enabled=true
 - **联想的判定率不等于准确率。** 手头 83 句真实语料实测：门槛 0.08 时 34.9%（每 3 句提醒一次，太吵），分层后约 24%，再加冷却。误报仍在收敛中——日常对话的样本还太少。
 - **自动抽取的线索质量不稳定。** 关键实词常在中段、跨词碎片（「端已」「的是」）会被抽出来。重要锚点应当手填 `cue`。
 - `capture` 只记录用户原话，不做摘要、不判重要性。
-- 便携包里的主档案是**快照**：`MEMORY.md` 更新后要再导出一次才会跟上。
 - 主档案不做自动合并：上传前比对 etag，别人动过就停下，要人读回来合。
 - **`pull` 只增不覆盖**：本地已有同名文件时，不会用云端新版替换它。换设备时如果本地留着旧副本，要先把旧的挪走再 `pull`。（2026-11-22 手机验收就因为这一点，`b1b2` 先跑出 6/9：本地三条锚点是没 `线索` 行的旧副本，云端早就有新版。）
 
