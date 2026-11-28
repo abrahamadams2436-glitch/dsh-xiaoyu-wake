@@ -215,6 +215,9 @@ export function resolveConfig(raw) {
     autoLoadOnFirst: c.autoLoadOnFirst !== false,
     // 主档案的本地位置：显式配置 > 旧版位置（anchors/MEMORY.md）> 新默认（数据根下）。
     archiveLocal: resolveArchiveLocal(c, anchorsDir),
+    // 本机严模式（默认关）：只在本机配置里开，不做界面、不写进介绍。
+    // 开了才校验七节、才把旧格式锚点也纳入闸门；对客户一律宽松。
+    strict: c.strict === true,
     // 旧版配置项：内置守则整段已移除，但键要认，不能静默吞掉（见 userHandbookText）。
     handbookMode: ['once', 'always', 'off'].includes(c.handbookMode) ? c.handbookMode : 'once',
     handbookFile: str(c.handbookFile, ''),
@@ -530,6 +533,63 @@ function dataFile(name) {
   return join(dataRoot(), name)
 }
 
+/** journal 的定位信息：只读、无副作用。目录缺/空/无权限都降级成一句话，
+ *  不替用户建目录，也不因为读不到就报错——别的机器上 journal 可能还没开始写。
+ *  路径从 anchorsDir 派生（数据根就是它的父级），换机器、换数据目录都跟着走。 */
+export function journalInventory(c) {
+  const dir = join(c.anchorsDir, '..', 'journal')
+  let names = []
+  let exists = true
+  try {
+    names = readdirSync(dir).filter((f) => /^\d{4}-\d{2}-\d{2}\.md$/.test(f)).sort()
+  } catch {
+    exists = false
+  }
+  let latest = null
+  if (names.length) {
+    const name = names[names.length - 1]
+    let size = 0
+    try { size = statSync(join(dir, name)).size } catch { size = 0 }
+    latest = { name, size }
+  }
+  return { dir, exists, total: names.length, latest }
+}
+
+/** 一行坐标：读的时候直接 read 这个文件名——glob 带子目录的 pattern 在部分宿主上匹配不到。 */
+export function journalLine(inv) {
+  const where = `【journal】${inv.dir}`
+  if (!inv.exists) return `${where}（目录还没建，journal_log 第一次写入时才创建）`
+  if (!inv.total) return `${where}（目录在，还没有日文件）`
+  const size = (inv.latest && inv.latest.size) || 0
+  const kb = size >= 1024 ? `${(size / 1024).toFixed(1)}KB` : `${size}B`
+  return `${where}（${inv.total} 个日文件，最新 ${inv.latest ? inv.latest.name : ''} ${kb}）｜要读就用 read 打开这个文件名，不要用 glob 搜目录`
+}
+
+/** 给主档里还没有 [#id] 的顶层条目补编号：多行算一条，只在首行末尾加，不重排。
+ *  编号从 x01 起，跳过已占用的号；已有编号的行原样不动。不写盘，由调用方决定。 */
+export function ensureItemIds(doc) {
+  const text = String(doc || '')
+  const lines = text.split('\n')
+  const existing = new Set([...text.matchAll(/\[#([a-z]+\d+)\]/g)].map((m) => m[1]))
+  let seq = 0
+  const added = []
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]
+    if (/^##/.test(line)) continue
+    if (!/^- /.test(line)) continue
+    if (/\[#[a-z]+\d+\]\s*$/.test(line)) continue
+    let id = ''
+    do {
+      seq += 1
+      id = `x${String(seq).padStart(2, '0')}`
+    } while (existing.has(id))
+    existing.add(id)
+    lines[i] = `${line.replace(/\s+$/, '')} [#${id}]`
+    added.push(id)
+  }
+  return { doc: lines.join('\n'), added, total: existing.size }
+}
+
 function indexFile(cfg) {
   return join(cfg.anchorsDir, 'INDEX.md')
 }
@@ -587,6 +647,12 @@ function isPureDigits(s) {
   return /^\d+$/.test(String(s || ''))
 }
 
+/** QQ 号例外：6–12 位纯数字当身份线索用，走精确子串匹配，不进二元组比较。
+ *  它本来会被 isPureDigits 挡掉——那样「看到号想起人」永远做不到。 */
+function isQqLike(s) {
+  return /^\d{6,12}$/.test(String(s || ''))
+}
+
 function cueBigrams(s) {
   const clean = String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '')
   const out = []
@@ -625,7 +691,7 @@ export function buildCueIndex(cfg) {
     const manual = manualLine
       .split(/[,，、\s]+/)
       .map((s) => s.trim())
-      .filter((s) => s && !hasNoise(s) && !CUE_STOP.has(s) && !isPureDigits(s))
+      .filter((s) => s && !hasNoise(s) && !CUE_STOP.has(s) && (!isPureDigits(s) || isQqLike(s)))
       .slice(0, 10)
     const cand = new Map()
     for (const g of cueBigrams(title)) cand.set(g, (cand.get(g) || 0) + 3)
@@ -642,7 +708,7 @@ export function buildCueIndex(cfg) {
     // 权重 1、排不进前 40，直接被截掉——真命中就是这么丢的。
     // 现在：噪声与常见词先挡掉，再按「权重高优先、同权重 df 低优先」取前 10。
     const auto = [...e.cand.entries()]
-      .filter(([g]) => !CUE_STOP.has(g) && !hasNoise(g) && !isPureDigits(g) && (df.get(g) || 0) <= limit)
+      .filter(([g]) => !CUE_STOP.has(g) && !hasNoise(g) && (!isPureDigits(g) || isQqLike(g)) && (df.get(g) || 0) <= limit)
       .sort((a, b) => b[1] - a[1] || (df.get(a[0]) || 0) - (df.get(b[0]) || 0))
       .map(([g]) => g)
       .slice(0, 10)
@@ -666,7 +732,7 @@ export function buildCueIndex(cfg) {
       builtAt: new Date().toISOString(),
       anchors: entries.length,
       anchorsStamp: stamp,
-      entries: entries.map((e) => ({ title: e.title, cues: e.cues })),
+      entries: entries.map((e) => ({ title: e.title, cues: e.cues, file: e.file })),
     }
     const cueFile = dataFile('_cue_index.json')
     ensureParent(cueFile)
@@ -702,9 +768,15 @@ export function findHints(cfg, text) {
   for (const e of idx.entries) {
     const cueSet = e.cues || []
     const hit = []
+    // QQ 号走精确子串：它是身份锚，不是语义线索，命中就直接算最强信号。
+    let qqHit = false
     // cue 可能是 3–4 字的完整词（鱼香肉丝、窗口隔离），查询切出来的是 2 字组。
     // 只比相等的话，「鱼香肉丝」永远等不到「鱼香」——补了线索也命不中。
     for (const c of cueSet) {
+      if (isQqLike(c)) {
+        if (String(text || '').includes(c)) { qqHit = true; hit.push(c) }
+        continue
+      }
       if (isPureDigits(c)) continue
       // 命中后检查那个片段本身是不是泛词：cue「长期问题」被子串「问题」对上，不算命中。
       // 子串命中还不够：命中的片段至少占 cue 的一半，否则「第一步加日志」会被「日志」两个字勾中。
@@ -717,6 +789,7 @@ export function findHints(cfg, text) {
           : [...qs].find((g) => g.length >= minLen && c.includes(g)) || ''
       if (seg && !GENERIC_CUE.has(seg)) hit.push(c)
     }
+    if (qqHit) return withRefLine(cfg, { kind: 'memory', title: e.title, score: 1, file: e.file || '' })
     if (!hit.length) continue
     const minDf = Math.min(...hit.map((g) => idx.df.get(g) || 99))
     const anyManual = hit.some((g) => (e.manualCues || []).includes(g))
@@ -726,10 +799,46 @@ export function findHints(cfg, text) {
     // 数据：83 句真实语料，0.08 时 34.9%（每 3 句提醒一次，太吵），0.15 时 18.1%。
     if (score < (anyManual ? 0.1 : 0.15)) continue
     if (!best || score > best.score) {
-      best = { kind: 'memory', title: e.title, score: Number(score.toFixed(3)) }
+      best = { kind: 'memory', title: e.title, score: Number(score.toFixed(3)), file: e.file || '' }
     }
   }
+  if (best) withRefLine(cfg, best)
   return best
+}
+
+/** 锚点注的是主档哪一条：读锚点的引用标签，回主档取那一行。
+ *  论文式的双向——锚点是参考文献，主档条文是正文，标签是注号。
+ *  找不到就返回空串，不让联想因为取注失败而整条不出现。 */
+function refLineOf(cfg, file) {
+  try {
+    if (!file) return ''
+    const p = join(cfg.anchorsDir, file)
+    if (!existsSync(p)) return ''
+    const t = readFileSync(p, 'utf8')
+    const id = (t.match(/^> 引用：\[#([^\]]+)\]/m) || [])[1]
+    if (!id) return ''
+    const doc = readFileSync(cfg.archiveLocal, 'utf8')
+    const hit = doc.split('\n').find((l) => l.includes(`[#${id}]`))
+    if (!hit) return ''
+    return hit
+      .replace(/^\s*[-*]\s*/, '')
+      .replace(/\s*\[#[^\]]+\]\s*$/, '')
+      .replace(/\*\*/g, '')
+      .trim()
+      .slice(0, 70)
+  } catch {
+    return ''
+  }
+}
+
+/** 联想命中后补一句「它注的是主档哪条」——双向的一半是回指。
+ *  直接按索引带出来的文件路径读，不再按标题反查：标题是标签，路径才是身份。 */
+function withRefLine(cfg, m) {
+  if (!m || m.kind === 'skill' || m.refLine) return m
+  try {
+    m.refLine = refLineOf(cfg, m.file)
+  } catch { /* 取注失败就只给标题 */ }
+  return m
 }
 
 /** 泛词：本身不指向任何具体事，只在句子里当骨架。
@@ -788,6 +897,9 @@ function assocHintLine(m) {
   // 防御：剥完还以数字开头，说明时间戳没清干净——宁可这一条不注入，也别往卡片里塞时间串。
   if (!core || /^[0-9]/.test(core)) return ''
   if (m.kind === 'skill') return `【这像是『${core}』】按 skill \`${m.skillId || core}\` 走，别凭感觉。`
+  if (m.refLine) {
+    return `【我好像记得有这回事】${core}——它注的是「${m.refLine}」。要不要翻一下再答？`
+  }
   return m.kind === 'error'
     ? `【这类你以前出错过】${core}——先翻一眼旧记录再答，别急着接。`
     : `【我好像记得有这回事】${core}——要不要翻一下再答？`
@@ -1321,6 +1433,108 @@ function cosList({ secretId, secretKey, bucket, region, prefix, max = 1000, time
 /** 补传：把本地有、云端没有的锚点一次推上去。
  *  为什么需要它：`anchor_save` 只保证「以后写的」会上传；换设备前手写的、旧流程产出的、
  *  上传失败留下的那些本地锚点，一直躺在本地，pull 一比对就变成「云端少了几条」。 */
+/** 原文池上云：只按文件增量传；读档只拉不读，不把原文注入上下文。
+ *  2026-11-28 定稿的方案：rawpool 跟着存档走，别的设备也能拿到同一份原文。 */
+/** 云端前缀：锚点走 cos.prefix（可配，和 pushAnchors 用同一个来源），原文池在它的父级下开 rawpool。
+ *  不写死 xiaoyu——别的用户前缀不同，写死就会删错对象、传到错地方。 */
+function cosAnchorPrefix(cfg) {
+  return String((cfg.sync.cos && cfg.sync.cos.prefix) || '').replace(/^\/+|\/+$/g, '')
+}
+
+function cosKeyOf(prefix, name) {
+  return prefix ? `${prefix}/${name}` : name
+}
+
+function cosRawPoolPrefix(cfg) {
+  const p = cosAnchorPrefix(cfg)
+  const parent = p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : ''
+  return cosKeyOf(parent, 'rawpool')
+}
+
+function rawPoolRoot() {
+  return join(dataRoot(), 'rawpool')
+}
+
+function readRawPoolCloudState(cfg) {
+  try {
+    const o = JSON.parse(readFileSync(dataFile('_rawpool_cloud.json'), 'utf8'))
+    return o && typeof o === 'object' ? o : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeRawPoolCloudState(state) {
+  try {
+    writeFileSync(dataFile('_rawpool_cloud.json'), JSON.stringify(state, null, 1), 'utf8')
+  } catch { /* 状态写不进就下次重传 */ }
+}
+
+async function pushRawPool(cfg, resolveCred) {
+  const cos = cfg.sync.cos || {}
+  if (!cosReady(cfg)) return { ok: false, note: '没配云端' }
+  const root = rawPoolRoot()
+  if (!existsSync(root)) return { ok: true, count: 0 }
+  const cred = await readCreds(resolveCred, cos)
+  if (cred.error) return { ok: false, note: cred.error }
+  const state = readRawPoolCloudState()
+  const base = { secretId: cred.secretId, secretKey: cred.secretKey, bucket: cos.bucket, region: cos.region, timeoutMs: cfg.sync.timeoutMs }
+  let n = 0
+  try {
+    for (const day of readdirSync(root)) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue
+      const dir = join(root, day)
+      let names = []
+      try { names = readdirSync(dir) } catch { continue }
+      for (const f of names) {
+        if (!f.endsWith('.jsonl')) continue
+        const p = join(dir, f)
+        const st = statSync(p)
+        const key = `${cosRawPoolPrefix(cfg)}/${day}/${f}`
+        if (Number(state[key]) === st.size) continue
+        try {
+          const r = await cosPut({ ...base, key, body: readFileSync(p), contentType: 'application/x-ndjson' })
+          if (r && r.ok) {
+            state[key] = st.size
+            n += 1
+          }
+        } catch { /* 单个传不上就下次 */ }
+      }
+    }
+  } finally {
+    writeRawPoolCloudState(state)
+  }
+  return { ok: true, count: n }
+}
+
+async function pullRawPool(cfg, resolveCred) {
+  const cos = cfg.sync.cos || {}
+  if (!cosReady(cfg)) return { ok: false, note: '没配云端' }
+  const cred = await readCreds(resolveCred, cos)
+  if (cred.error) return { ok: false, note: cred.error }
+  const base = { secretId: cred.secretId, secretKey: cred.secretKey, bucket: cos.bucket, region: cos.region, timeoutMs: cfg.sync.timeoutMs }
+  const listed = await cosList({ ...base, prefix: `${cosRawPoolPrefix(cfg)}/` })
+  const keys = listed && listed.ok && Array.isArray(listed.keys) ? listed.keys : []
+  const rpPrefix = `${cosRawPoolPrefix(cfg)}/`
+  let n = 0
+  for (const key of keys) {
+    if (!key.startsWith(rpPrefix)) continue
+    const rest = key.slice(rpPrefix.length)
+    const m = /^(\d{4}-\d{2}-\d{2})\/(.+\.jsonl)$/.exec(rest)
+    if (!m) continue
+    const p = join(rawPoolRoot(), m[1], m[2])
+    if (existsSync(p)) continue
+    try {
+      const got = await cosGet({ ...base, key })
+      if (!got.ok) continue
+      ensureParent(p)
+      writeFileSync(p, got.text, 'utf8')
+      n += 1
+    } catch { /* 单个拉不下来就跳过 */ }
+  }
+  return { ok: true, count: n }
+}
+
 async function pushAnchors(cfg, resolveCred) {
   const cos = cfg.sync.cos || {}
   if (!cosReady(cfg)) return { ok: false, note: '没配云端（kind=cos + bucket/region）' }
@@ -3142,8 +3356,8 @@ export function apply(ctx, rawConfig) {
         }
       } catch { /* 没有队列就只说窗口数 */ }
       return left
-        ? `；全设备汇总：${n} 个窗口有新内容，${all} 批待审（还差 ${left} 批），在 ~/.dsh/xiaoyu-wake/collect/${day}/`
-        : `；全设备汇总：${n} 个窗口有新内容，在 ~/.dsh/xiaoyu-wake/collect/${day}/`
+        ? `；全设备汇总：${n} 个窗口有新内容，${all} 批待审（还差 ${left} 批），在 ${join(dataRoot(), 'collect', day)}/`
+        : `；全设备汇总：${n} 个窗口有新内容，在 ${join(dataRoot(), 'collect', day)}/`
     } catch (e) {
       return `；全设备汇总失败：${String((e && e.message) || e).slice(0, 60)}`
     }
@@ -3248,6 +3462,7 @@ export function apply(ctx, rawConfig) {
       return ''
     }
     let left = 0
+    let lastSpot = ''
     for (const f of names) {
       let t = ''
       try {
@@ -3257,22 +3472,28 @@ export function apply(ctx, rawConfig) {
       }
       const segs = []
       let cur = null
+      let lineNo = 0
       for (const line of t.split(/\r?\n/)) {
+        lineNo += 1
         if (/^## 顺手审 · /.test(line)) {
           if (cur) segs.push(cur)
-          cur = `${line}\n`
+          cur = { text: `${line}\n`, line: lineNo }
         } else if (/^## /.test(line)) {
           if (cur) segs.push(cur)
           cur = null
-        } else if (cur !== null) {
-          cur += `${line}\n`
+        } else if (cur) {
+          cur.text += `${line}\n`
         }
       }
       if (cur) segs.push(cur)
-      left += segs.filter((s) => !/已提炼/.test(s)).length
+      for (const s of segs) {
+        if (/已提炼/.test(s.text)) continue
+        left += 1
+        lastSpot = `${f}:${s.line}`
+      }
     }
     if (!left) return ''
-    return `journal 里还有 ${left} 段顺手搬进来、没提炼的原文（估算，按「已提炼」标记数）。挑一段看，该记的写成锚点，段尾写「已提炼」销账。`
+    return `journal 里还有 ${left} 段顺手搬进来、没提炼的原文（最近一段在 ${lastSpot}；估算，按「已提炼」标记数）。挑一段看，该记的写成锚点，段尾写「已提炼」销账。`
   }
   let cloudCheckedAt = 0
   const ensureCloudChecked = async () => {
@@ -3291,6 +3512,11 @@ export function apply(ctx, rawConfig) {
       const n = Array.isArray(r.pulled) ? r.pulled.length : Number(r.pulled || 0)
       state.cloudCheck = { at: cloudCheckedAt, note: n > 0 ? `补了 ${n} 条` : '一致' }
       if (n > 0) ctx.logger?.info?.(`xiaoyu-wake: 读档前核对云端，补下 ${n} 条`)
+      // 原文池也拉差异：只拉不读，不进上下文。
+      try {
+        const rp = await pullRawPool(cfg, resolveCred)
+        if (rp && rp.ok && rp.count > 0) ctx.logger?.info?.(`xiaoyu-wake: 原文池拉回 ${rp.count} 个文件`)
+      } catch { /* 拉不到不影响读档 */ }
     } catch (e) {
       state.cloudCheck = { at: cloudCheckedAt, note: `未核对（${String((e && e.message) || e).slice(0, 30)}）` }
     }
@@ -3404,6 +3630,8 @@ export function apply(ctx, rawConfig) {
       lines.push(`⚠ 有 ${conflicts.length} 个未处理的档案冲突（${join(conflictsDir(cfg), conflicts[0])} 等），先看一眼再改档案。`)
     }
 
+    // journal 坐标：每次读档都带，路径随手可读；不依赖模型自己找目录。
+    try { lines.push(journalLine(journalInventory(cfg))) } catch { /* 定位失败不影响读档 */ }
     let files = []
     let err = ''
     try {
@@ -3663,7 +3891,7 @@ export function apply(ctx, rawConfig) {
         const nowMs = Date.now()
         if (rp && rp.enabled && nowMs - Number(state.rawPoolAt || 0) > rp.intervalMinutes * 60000) {
           state.rawPoolAt = nowMs
-          runRawPool({ config: rp })
+          runRawPool({ config: rp, root: join(dataRoot(), 'rawpool'), sessions: join(dshHome(), 'sessions') })
         }
       } catch { /* 兜底失败不影响对话 */ }
       // 旧错库联想：这句像不像以前出过的错。阈值 0.35（方案定稿），只对根会话算——
@@ -3976,7 +4204,7 @@ export function apply(ctx, rawConfig) {
   // 2) 锚点工具。
   ctx.tools.register({
     name: 'anchor_save',
-    description: '存一条长期锚点（身份 / 偏好 / 承诺 / 事件）并同步。',
+    description: '存一条长期锚点并同步。写前先问：这条是改变做法的（下次会照做），还是值得回看的（改变了认法，或他和我之间的那一次）？都不是就留在 journal，别写。过程与版本、环境快照、工作流水、待办都不进锚点。',
     // ctx.tools.register 收的是已编译的 ToolDefinition：parameters 必须是标准 JSON Schema。
     // 属性级 `required: true` 只是 defineTool 的书写语法，直接传给注册表会被原样送进模型请求，
     // 模型 API 解析失败即整轮 400。所以这里显式写成 object + required 数组。
@@ -3988,6 +4216,8 @@ export function apply(ctx, rawConfig) {
         tags: { type: 'string', description: '逗号分隔，可选。' },
         cue: { type: 'string', description: '逗号分隔，3-5 个指向「这件事的本质」的词；不写当时的场景道具（手机、验收、晚上、打包）。填了就用它做联想线索，不填自动抽取。' },
         topic: { type: 'string', description: '人格/用户/重要时刻/偏好/雷点/承诺/事件。' },
+        kind: { type: 'string', enum: ['道理', '事', '阶段'], description: '三类之一：道理=下次会照做；事=改变了认法或值得回看；阶段=有时效、完成或过期就移出。' },
+        ref: { type: 'string', description: '这条锚点注的主档条目 id（如 v07、r01）。对不上就留空，会写成 [#空白]，等攒够三条再上升。' },
         scene: { type: 'string', description: '当时在做什么（建议填）。' },
         supersedes: { type: 'string', description: '被这条修正的旧锚点标题。' },
       },
@@ -4008,6 +4238,9 @@ export function apply(ctx, rawConfig) {
         return TEXT_BLOCK([
           `已存锚点：${v.path || '(未知路径)'}`,
           v.topic ? `主题：${v.topic}` : '',
+          v.kind ? `类别：${v.kind}` : '',
+          v.ref ? `引用：${v.ref}` : '',
+          v.refNote || '',
           v.scene ? `场景：${v.scene}` : '',
           v.superseded ? `已标记取代：《${v.superseded}》` : '',
           v.near ? `提醒：跟《${v.near.title}》有 ${v.near.score} 像。如果是同一件事，下次用 supersedes 指过去；不是就留着，两条都算数。` : '',
@@ -4047,11 +4280,28 @@ export function apply(ctx, rawConfig) {
       const file = `${stamp()}-${slugify(title)}.md`
       const path = join(cfg.anchorsDir, file)
       const tags = String(args.tags || '').trim()
+      // 三类与引用：写锚点时就定好注的是主档哪一条，代码保证，不靠记性。
+      const kind = ['道理', '事', '阶段'].includes(String(args.kind || '').trim())
+        ? String(args.kind).trim()
+        : '事'
+      let ref = String(args.ref || '').trim().replace(/^\[?#?|\]?$/g, '')
+      let refNote = ''
+      if (ref) {
+        // 对不上主档条目就当空白，不写一个悬空引用。
+        let doc = ''
+        try { doc = readFileSync(cfg.archiveLocal, 'utf8') } catch { doc = '' }
+        if (!doc.includes(`[#${ref}]`)) {
+          refNote = `ref「${ref}」在主档里找不到，已写成空白标签。`
+          ref = ''
+        }
+      }
       const headLines = [
         `# ${title}`,
         '',
         `> 记录于 ${new Date().toISOString()}`,
         `> 主题：${topic}`,
+        `> 类别：${kind}`,
+        `> 引用：[#${ref || '空白'}]`,
         `> 场景：${scene}`,
       ]
       if (tags) headLines.push(`> 标签：${tags}`)
@@ -4088,7 +4338,247 @@ export function apply(ctx, rawConfig) {
       const tips = []
       if (!sceneRaw) tips.push('scene 是自动补的时间——补一句当时在做什么，以后两条记忆打架时靠它解释。')
       if (!/「[^」]{2,}」|“[^”]{2,}”|"[^"]{2,}"/.test(body)) tips.push('正文里没带原话——加一句他说的，用「」括起来；只写转述，以后就看不出当时他到底怎么说的。')
-      return { saved: true, path, file, topic, scene, superseded, near, sync, manifest, tips }
+      return { saved: true, path, file, topic, kind, ref, refNote, scene, superseded, near, sync, manifest, tips }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'archive_check',
+    description: '主档与锚点的双向核对：结构、标签、引用完整、空白标签聚类；顺手生成 REFS.json（主档条目 → 锚点清单）。只报事实，不判主档结构对错——主档怎么写由用户定。',
+    parameters: { type: 'object', properties: {}, required: [] },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        if (!v || v.ok === false) return TEXT_BLOCK(`核对失败：${(v && v.reason) || '未知'}`)
+        const lines = [
+          `主档 ${v.chars} 字｜条目 ${v.ids.length} 个｜锚点 ${v.anchors} 条`,
+          v.sections.length ? `结构：${v.sections.length} 节（${v.sections.join(' / ')}）` : '结构：没有二级标题',
+          !v.ids.length ? '主档还没有条目索引（[#id]）——双向引用未启用'
+            : v.missingIds.length ? `没被引用的条目：${v.missingIds.join(', ')}` : '每个条目都有锚点解释',
+          `道理 ${v.kinds['道理'] || 0} / 事 ${v.kinds['事'] || 0} / 阶段 ${v.kinds['阶段'] || 0}`,
+          v.blank ? `空白标签 ${v.blank} 条${v.clusters.length ? `，同内核可上升：${v.clusters.map((c) => c.name + '×' + c.n).join('、')}` : ''}` : '没有空白标签',
+          ...(Array.isArray(v.fmt) && v.fmt.length ? v.fmt.map((x) => `格式：${x}`) : []),
+          ...(Array.isArray(v.stageOld) && v.stageOld.length ? [`阶段类超 30 天没复盘：${v.stageOld.slice(0, 3).join('、')}${v.stageOld.length > 3 ? ' 等' : ''}`] : []),
+        ]
+        return TEXT_BLOCK(lines.filter(Boolean).join('\n'))
+      },
+    },
+    timeoutMs: 30000,
+    async execute() {
+      let doc = ''
+      try { doc = readFileSync(cfg.archiveLocal, 'utf8') } catch { return { ok: false, reason: '读不到主档' } }
+      const chars = doc.length
+      const sections = (doc.match(/^##\s+.+$/gm) || []).map((s) => s.replace(/^##\s*/, '').slice(0, 10))
+      const ids = [...new Set([...doc.matchAll(/\[#([a-z]+\d+)\]/g)].map((m) => m[1]))]
+      const files = readdirSync(cfg.anchorsDir).filter((f) => f.endsWith('.md') && !/^(archive-|backup-|INDEX)/i.test(f))
+      const kinds = {}
+      const refs = {}
+      const blankList = []
+      for (const f of files) {
+        let t = ''
+        try { t = readFileSync(join(cfg.anchorsDir, f), 'utf8') } catch { continue }
+        const kind = (t.match(/^> 类别：(.*)$/m) || [])[1] || ''
+        const ref = (t.match(/^> 引用：\[#([^\]]+)\]/m) || [])[1] || ''
+        kinds[kind || '未标'] = (kinds[kind || '未标'] || 0) + 1
+        if (ref && ref !== '空白') (refs[ref] = refs[ref] || []).push(f)
+        if (ref === '空白' || !ref) blankList.push(f.replace(/^\d{4}-\d{2}-\d{2}T[\d-]+Z-/, '').replace(/\.md$/, ''))
+      }
+      const missingIds = ids.filter((id) => !refs[id])
+      // 双向索引：主档条目 → 解释它的锚点标题。它是派生物，每次核对重建。
+      try {
+        const dump = {
+          builtAt: new Date().toISOString(),
+          ids: Object.fromEntries(ids.map((id) => [id, (refs[id] || []).map((f) => f.replace(/^\d{4}-\d{2}-\d{2}T[\d-]+Z-/, '').replace(/\.md$/, ''))])),
+        }
+        writeFileSync(dataFile('REFS.json'), JSON.stringify(dump, null, 1), 'utf8')
+      } catch { /* 索引写不进不影响核对 */ }
+      // 空白标签按内核聚类：同一内核攒到三条，就该上升成主档条目。
+      const parent = blankList.map((_, i) => i)
+      const find = (x) => (parent[x] === x ? x : (parent[x] = find(parent[x])))
+      const grams = blankList.map((t) => bigrams(t))
+      for (let i = 0; i < blankList.length; i += 1) {
+        for (let j = i + 1; j < blankList.length; j += 1) {
+          const a = grams[i]
+          const b = grams[j]
+          if (!a.size || !b.size) continue
+          let inter = 0
+          for (const x of a) if (b.has(x)) inter += 1
+          if (inter >= 3 && inter / Math.min(a.size, b.size) >= 0.5) {
+            const ra = find(i)
+            const rb = find(j)
+            if (ra !== rb) parent[rb] = ra
+          }
+        }
+      }
+      const groups = new Map()
+      blankList.forEach((t, i) => {
+        const r = find(i)
+        if (!groups.has(r)) groups.set(r, [])
+        groups.get(r).push(t)
+      })
+      const clusters = [...groups.values()].filter((g) => g.length >= 3)
+        .map((g) => ({ name: g[0].slice(0, 18), n: g.length }))
+        .sort((a, b) => b.n - a.n)
+      // 每节格式：格式是代码级的，不靠记性。
+      const fmt = []
+      const cut = (a, b) => {
+        const i = doc.indexOf(a)
+        const j = b ? doc.indexOf(b) : doc.length
+        return i >= 0 ? doc.slice(i, j > i ? j : doc.length) : ''
+      }
+      const sec1 = cut('## 一、', '## 二、')
+      if (sec1 && !['基础', '平行', '线性'].every((k) => sec1.includes(k))) fmt.push('一、我是谁缺基础/平行/线性三格')
+      const sec2 = cut('## 二、', '## 三、')
+      if (sec2 && !['世界观', '人生观', '价值观'].every((k) => sec2.includes(k))) fmt.push('二、三观缺世界观/人生观/价值观')
+      const sec4 = cut('## 四、', '## 五、')
+      if (sec4 && !sec4.includes('节点对应')) fmt.push('四、关系缺节点对应')
+      // 阶段类超期：有「阶段」却没在 30 天内复盘过的，提醒移出。
+      const stageOld = []
+      const nowMs = Date.now()
+      for (const f of files) {
+        let t = ''
+        try { t = readFileSync(join(cfg.anchorsDir, f), 'utf8') } catch { continue }
+        if ((t.match(/^> 类别：(.*)$/m) || [])[1] !== '阶段') continue
+        const at = (t.match(/^> 记录于 (.*)$/m) || [])[1] || ''
+        const ts = Date.parse(at)
+        if (ts && nowMs - ts > 30 * 86400000) stageOld.push(f.replace(/^\d{4}-\d{2}-\d{2}T[\d-]+Z-/, '').replace(/\.md$/, ''))
+      }
+      return { ok: true, chars, sections, ids, anchors: files.length, kinds, missingIds, blank: blankList.length, clusters, fmt, stageOld }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'anchor_retire',
+    description: '把一条阶段类锚点移出锚点库（进 retired/），并同步删云端。只有类别：阶段的能移；道理和事要上升成主档条目或转技能，过程类本就不该写进来。',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: '锚点标题（去掉时间戳前缀，如「原文池上云方案定稿-不脱敏-手机不开工」）。' },
+        why: { type: 'string', description: '为什么淘汰：完成 / 过期 / 作废。' },
+      },
+      required: ['title'],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        if (!v || v.ok === false) return TEXT_BLOCK((v && v.report) || '没成')
+        return TEXT_BLOCK([`已移出：${v.title}`, v.cloud ? `云端：${v.cloud}` : ''].filter(Boolean).join('\n'))
+      },
+    },
+    timeoutMs: 60000,
+    async execute(args) {
+      const title = String(args.title || '').trim()
+      if (!title) return { ok: false, report: 'title 不能空' }
+      const f = readdirSync(cfg.anchorsDir).find((n) => n.endsWith('.md') && !/^(archive-|backup-|INDEX)/i.test(n)
+        && n.replace(/^\d{4}-\d{2}-\d{2}T[\d-]+Z-/, '').replace(/\.md$/, '') === title)
+      if (!f) return { ok: false, report: `没找到《${title}》` }
+      const t = readFileSync(join(cfg.anchorsDir, f), 'utf8')
+      const kind = (t.match(/^> 类别：(.*)$/m) || [])[1] || ''
+      if (kind !== '阶段') {
+        return {
+          ok: false,
+          report: `《${title}》是「${kind || '未标类别'}」，不是阶段类，不能淘汰。道理和事该上升成主档条目或转技能；过程类本就不该写进来。`,
+        }
+      }
+      const ret = join(cfg.anchorsDir, '..', 'retired')
+      ensureDir(ret)
+      const to = join(ret, f)
+      if (existsSync(to)) rmSync(to, { force: true })
+      renameSync(join(cfg.anchorsDir, f), to)
+      // 云端同名必须一起删：只移本地的话，读档的云端核对会把它拉回来。
+      let cloud = ''
+      try {
+        const cos = cfg.sync.cos || {}
+        if (cfg.sync.kind === 'cos' && cos.bucket) {
+          const cred = await readCreds(resolveCred, cos)
+          if (!cred.error) {
+            const base = { secretId: cred.secretId, secretKey: cred.secretKey, bucket: cos.bucket, region: cos.region, timeoutMs: cfg.sync.timeoutMs }
+            const r = await cosDelete({ ...base, key: cosKeyOf(cosAnchorPrefix(cfg), f) })
+            cloud = r && r.ok ? '已删' : `删除失败（${(r && (r.error || r.status)) || '未知'}）`
+          } else {
+            cloud = `删除失败：${cred.error}`
+          }
+        }
+      } catch (e) {
+        cloud = `删除失败：${String((e && e.message) || e)}`
+      }
+      return { ok: true, title, cloud, why: String(args.why || '') }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'anchor_archive',
+    description: '把一批锚点封存成一个 archive-*.md：内容合并进封存档、原文件移出锚点库、云端同名删掉。用于同内核旧锚点的归档。',
+    parameters: {
+      type: 'object',
+      properties: {
+        titles: { type: 'array', items: { type: 'string' }, description: '要封存的锚点标题（不含时间戳前缀）。' },
+      },
+      required: ['titles'],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        if (!v || v.ok === false) return TEXT_BLOCK((v && v.report) || '没成')
+        return TEXT_BLOCK([
+          `已封存 ${v.count} 条 → ${v.file}`,
+          v.cloudOk || v.cloudFail ? `云端：删 ${v.cloudOk} 条${v.cloudFail ? `，失败 ${v.cloudFail} 条` : ''}` : '',
+        ].filter(Boolean).join('\n'))
+      },
+    },
+    timeoutMs: 120000,
+    async execute(args) {
+      const titles = Array.isArray(args.titles) ? args.titles.map((x) => String(x || '').trim()).filter(Boolean) : []
+      if (!titles.length) return { ok: false, report: 'titles 不能空' }
+      const found = []
+      for (const t of titles) {
+        const f = readdirSync(cfg.anchorsDir).find((n) => n.endsWith('.md') && !/^(archive-|backup-|INDEX)/i.test(n)
+          && n.replace(/^\d{4}-\d{2}-\d{2}T[\d-]+Z-/, '').replace(/\.md$/, '') === t)
+        if (f) found.push({ t, f, text: readFileSync(join(cfg.anchorsDir, f), 'utf8') })
+      }
+      if (!found.length) return { ok: false, report: '一条都没找到' }
+      const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '')
+      let n = 1
+      let fname = ''
+      do {
+        fname = `archive-${stamp}-${String(n).padStart(3, '0')}.md`
+        n += 1
+      } while (existsSync(join(cfg.anchorsDir, fname)))
+      const body = [
+        `# 封存 ${stamp} · ${found.length} 条`,
+        '',
+        '> 从锚点库封存：内容合进本档，原文件移出（retired/），云端同名已删。',
+        `> 条目：${found.map((x) => x.t).join('、')}`,
+        '',
+      ]
+      for (const x of found) {
+        body.push('---', '', `## ${x.t}`, '', x.text.split('\n').filter((l) => l.trim() && !/^>/.test(l)).join('\n'), '')
+      }
+      writeFileSync(join(cfg.anchorsDir, fname), body.join('\n'), 'utf8')
+      const ret = join(cfg.anchorsDir, '..', 'retired')
+      ensureDir(ret)
+      let cloudOk = 0
+      let cloudFail = 0
+      try {
+        const cos = cfg.sync.cos || {}
+        const cred = cfg.sync.kind === 'cos' && cos.bucket ? await readCreds(resolveCred, cos) : null
+        const base = cred && !cred.error
+          ? { secretId: cred.secretId, secretKey: cred.secretKey, bucket: cos.bucket, region: cos.region, timeoutMs: cfg.sync.timeoutMs }
+          : null
+        for (const x of found) {
+          const to = join(ret, x.f)
+          if (existsSync(to)) rmSync(to, { force: true })
+          renameSync(join(cfg.anchorsDir, x.f), to)
+          if (base) {
+            try {
+              const r = await cosDelete({ ...base, key: cosKeyOf(cosAnchorPrefix(cfg), x.f) })
+              if (r && r.ok) cloudOk += 1
+              else cloudFail += 1
+            } catch { cloudFail += 1 }
+          }
+        }
+      } catch { /* 移不出就留着，下次再封 */ }
+      return { ok: true, file: fname, count: found.length, cloudOk, cloudFail }
     },
   })
 
@@ -4322,7 +4812,7 @@ export function apply(ctx, rawConfig) {
 
   ctx.tools.register({
     name: 'anchor_list',
-    description: '列出最近的锚点。',
+    description: '列出最近的锚点，末尾附 journal 的绝对路径。读 journal 直接用 read 打开给到的文件名，不要用 glob 搜目录。',
     parameters: {
       type: 'object',
       properties: {
@@ -4334,14 +4824,17 @@ export function apply(ctx, rawConfig) {
       render(_args, value) {
         const v = value && typeof value === 'object' ? value : {}
         const items = Array.isArray(v.items) ? v.items : []
-        if (!items.length) return TEXT_BLOCK('锚点库是空的。用 anchor_save 记第一条。')
-        return TEXT_BLOCK(items.map((it) => `- ${it.file} — ${it.title}`).join('\n'))
+        const loc = v.journal ? journalLine(v.journal) : ''
+        const body = items.length
+          ? items.map((it) => `- ${it.file} — ${it.title}`).join('\n')
+          : '锚点库是空的。用 anchor_save 记第一条。'
+        return TEXT_BLOCK(loc ? `${body}\n\n${loc}` : body)
       },
     },
     timeoutMs: 15000,
     async execute(args) {
       const limit = Math.min(200, Math.max(1, Number(args.limit) || 20))
-      return { items: listAnchors(cfg, limit) }
+      return { items: listAnchors(cfg, limit), journal: journalInventory(cfg) }
     },
   })
 
@@ -4469,6 +4962,10 @@ export function apply(ctx, rawConfig) {
         if (v.key) bits.push(v.key)
         if (v.count !== undefined) bits.push(`清单 ${v.count} 条`)
         if (v.path) bits.push(v.path)
+        if (v.anchorsBackfill) bits.push(`补传锚点 ${v.anchorsBackfill} 条`)
+        if (v.clusterNote) bits.push(v.clusterNote)
+        if (v.legacyNote) bits.push(v.legacyNote)
+        if (v.idsNote) bits.push(v.idsNote)
         if (v.note) bits.push(v.note)
         return TEXT_BLOCK(bits.join('；') || '完成')
       },
@@ -4555,7 +5052,133 @@ export function apply(ctx, rawConfig) {
             report: `拒绝上传：今天还有 ${pendingReview} 批没审。顺序是 ①读批次 ②每批审完调 review_done 标掉并写判断 ③落笔写锚点 ④再 push-archive。审到 0 批再传——原文不入云，没审等于那一段永久丢失。确要强传加 force:true。`,
           }
         }
+        // 主档条目编号：升级上来的旧档没有 [#id]，第一次存档时自动补一次。
+        // 多行算一条，只在首行末尾加，已有编号不动；补前先留底，留底失败就不补。
+        let idsAdded = 0
+        // 只给客户开：本机主档已有自己的编号体系（r/w/v/m/rel），不需要自动补。
+        if (!cfg.strict) {
+          try {
+            const rawIds = readFileSync(cfg.archiveLocal, 'utf8')
+            const fixed = ensureItemIds(rawIds)
+            if (fixed.added.length) {
+              let backed = false
+              try {
+                const stampIds = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+                const bakIds = join(dataRoot(), 'backups', `MEMORY-auto-ids-${stampIds}.md`)
+                ensureParent(bakIds)
+                writeFileSync(bakIds, rawIds, 'utf8')
+                backed = true
+              } catch { backed = false }
+              if (backed) {
+                writeFileSync(cfg.archiveLocal, fixed.doc, 'utf8')
+                idsAdded = fixed.added.length
+              }
+            }
+          } catch { /* 补编号失败不挡上传 */ }
+        }
+        // 2026-11-29：客户版不校验主档节数——七节只是本机自己的写法，不拿来要求用户。
+        // 本机严模式（cfg.strict）下才照旧拒传。
+        if (cfg.strict && args.force !== true) {
+          try {
+            const doc = readFileSync(cfg.archiveLocal, 'utf8')
+            const sections = (doc.match(/^##\s+.+$/gm) || []).map((s) => s.replace(/^##\s*/, '').slice(0, 10))
+            if (sections.length !== 7) {
+              return {
+                ok: false,
+                blocked: 'archive_format',
+                sections,
+                report: `拒绝上传：本机严模式下主档是 ${sections.length} 节，不是七节。按「〇规则 / 一我是谁 / 二三观 / 三元认知 / 四关系 / 五当前状态 / 六索引」补齐再传；或临时加 force:true。`,
+              }
+            }
+          } catch { /* 读不到主档就交给 pushArchive 自己报 */ }
+        }
+        // 锚点闸门：空白标签同内核攒到三条、阶段类超期没复盘，都要求先处理再传。
+        // 只对带「引用」行的新锚点生效；旧锚点不参与闸门，只做一次提醒。
+        let legacyNote = ''
+        if (args.force !== true) {
+          try {
+            const files = readdirSync(cfg.anchorsDir).filter((f) => f.endsWith('.md') && !/^(archive-|backup-|INDEX)/i.test(f))
+            const blanks = []
+            const stageOld = []
+            const legacyTitles = []
+            const nowMs = Date.now()
+            for (const f of files) {
+              let t = ''
+              try { t = readFileSync(join(cfg.anchorsDir, f), 'utf8') } catch { continue }
+              const ref = (t.match(/^> 引用：\[#([^\]]+)\]/m) || [])[1] || ''
+              const kind = (t.match(/^> 类别：(.*)$/m) || [])[1] || ''
+              const title = f.replace(/^\d{4}-\d{2}-\d{2}T[\d-]+Z-/, '').replace(/\.md$/, '')
+              const hasRefLine = /^> 引用：/m.test(t)
+              if (!hasRefLine) {
+                // 本机严模式：旧锚点也纳入闸门；客户版跳过，只做一次提醒。
+                if (cfg.strict) blanks.push(title)
+                else legacyTitles.push(title)
+              } else if (ref === '空白' || !ref) blanks.push(title)
+              if (kind === '阶段') {
+                const at = (t.match(/^> 记录于 (.*)$/m) || [])[1] || ''
+                const ts = Date.parse(at)
+                if (ts && nowMs - ts > 30 * 86400000) stageOld.push(title)
+              }
+            }
+            // 一次性提醒：旧锚点没有「引用」行，不参与闸门；写标记，只提醒一次。
+            if (legacyTitles.length) {
+              const marker = dataFile('_legacy_ref_reminded.json')
+              if (!existsSync(marker)) {
+                try {
+                  writeFileSync(marker, JSON.stringify({ at: Date.now(), count: legacyTitles.length }), 'utf8')
+                  legacyNote = `有 ${legacyTitles.length} 条旧锚点没有「引用」行，这次不参与闸门；要纳入就补一行 \`> 引用：[#条目号]\`（只提醒这一次）。`
+                } catch { /* 写不进就下次再提醒 */ }
+              }
+            }
+            const parent = blanks.map((_, i) => i)
+            const find = (x) => (parent[x] === x ? x : (parent[x] = find(parent[x])))
+            const grams = blanks.map((t) => bigrams(t))
+            for (let i = 0; i < blanks.length; i += 1) {
+              for (let j = i + 1; j < blanks.length; j += 1) {
+                const a = grams[i]
+                const b = grams[j]
+                if (!a.size || !b.size) continue
+                let inter = 0
+                for (const x of a) if (b.has(x)) inter += 1
+                if (inter >= 3 && inter / Math.min(a.size, b.size) >= 0.5) {
+                  const ra = find(i)
+                  const rb = find(j)
+                  if (ra !== rb) parent[rb] = ra
+                }
+              }
+            }
+            const groups = new Map()
+            blanks.forEach((t, i) => {
+              const r = find(i)
+              if (!groups.has(r)) groups.set(r, [])
+              groups.get(r).push(t)
+            })
+            const rise = [...groups.values()].filter((g) => g.length >= 3)
+              .map((g) => `${g.length} 条：${g.slice(0, 4).map((t) => t.slice(0, 16)).join(' / ')}${g.length > 4 ? ' …' : ''}`)
+            if (rise.length || stageOld.length) {
+              // 记下这批空白，下次上传时才能报「上次拦的那批，各自去了哪」。
+              try {
+                writeFileSync(dataFile('_cluster_pending.json'), JSON.stringify({ at: Date.now(), members: blanks }), 'utf8')
+              } catch { /* 记录失败不影响拦截 */ }
+              return {
+                ok: false,
+                blocked: 'anchor_gate',
+                report: [
+                  rise.length ? `空白标签可上升：${rise.join('、')}——去 archive_check 看全清单，要么上升成主档条目，要么标成「阶段」或移出。` : '',
+                  stageOld.length ? `阶段类超 30 天：${stageOld.slice(0, 3).join('、')}——过期或完成的移出。` : '',
+                  '确要强传加 force:true。',
+                ].filter(Boolean).join('\n'),
+              }
+            }
+          } catch { /* 检查失败不挡上传，交给 archive_check 手动看 */ }
+        }
         const pushed = await pushArchive(cfg, resolveCred, Boolean(args.force))
+        if (legacyNote && pushed && typeof pushed === 'object') pushed.legacyNote = legacyNote
+        if (idsAdded && pushed && typeof pushed === 'object') pushed.idsNote = `主档补了 ${idsAdded} 条条目编号（[#x01] 起，多行算一条）`
+        // 原文池跟着存档走：只传变了的文件，失败不挡主档上传。
+        if (pushed && pushed.ok) {
+          try { await pushRawPool(cfg, resolveCred) } catch { /* 原文池传不上不影响存档 */ }
+        }
         // 固化「收完要判断」这个动作：只有这批汇总之后真写过锚点，才提交水位。
         // 收上来没落笔＝白收，水位不动，下次存档还会把同一批带出来。
         if (pushed && pushed.ok && !pushed.unchanged) {
@@ -4598,6 +5221,53 @@ export function apply(ctx, rawConfig) {
           } catch { /* 补传失败不挡存档，下次再补 */ }
           // 便携包已弃用（2026-11-25）：主档和锚点各自在云端，不必再拼一份。
         }
+        // 空白聚类简报：能过闸门说明没有攒够三条的簇；写进回执，「处理完了」才有据。
+        try {
+          const files2 = readdirSync(cfg.anchorsDir).filter((f) => f.endsWith('.md') && !/^(archive-|backup-|INDEX)/i.test(f))
+          let blank2 = 0
+          const byTitle = new Map()
+          for (const f of files2) {
+            const t2 = readFileSync(join(cfg.anchorsDir, f), 'utf8')
+            const ref2 = (t2.match(/^> 引用：\[#([^\]]+)\]/m) || [])[1] || ''
+            const title2 = f.replace(/^\d{4}-\d{2}-\d{2}T[\d-]+Z-/, '').replace(/\.md$/, '')
+            byTitle.set(title2, ref2)
+            if (ref2 === '空白' || !ref2) blank2 += 1
+          }
+          if (pushed && typeof pushed === 'object') pushed.clusterNote = `空白聚类：${blank2} 条，无同内核簇`
+          // 上次被闸门拦下的那批，现在各自去了哪：已挂 / 仍空白 / 已移出或封存。
+          try {
+            const pf = dataFile('_cluster_pending.json')
+            if (existsSync(pf)) {
+              const prev = JSON.parse(readFileSync(pf, 'utf8'))
+              const members = Array.isArray(prev && prev.members) ? prev.members : []
+              let linked = 0
+              let still = 0
+              let gone = 0
+              for (const t3 of members) {
+                if (!byTitle.has(t3)) gone += 1
+                else if (byTitle.get(t3) === '空白') still += 1
+                else linked += 1
+              }
+              if (members.length && pushed && typeof pushed === 'object') {
+                // 逐条：谁 → 去了哪。挂上的还要带一眼主档那条写的是什么，才看得住。
+                let mainDoc = ''
+                try { mainDoc = readFileSync(cfg.archiveLocal, 'utf8') } catch { mainDoc = '' }
+                const detail = members.map((t3) => {
+                  if (!byTitle.has(t3)) return `- ${t3} → 已移出/封存`
+                  const ref = byTitle.get(t3)
+                  if (ref === '空白' || !ref) return `- ${t3} → 仍空白`
+                  const hit = mainDoc.split('\n').find((l) => l.includes(`[#${ref}]`))
+                  const brief = hit
+                    ? hit.replace(/^\s*[-*]\s*/, '').replace(/\s*\[#[^\]]+\]\s*$/, '').replace(/\*\*/g, '').trim().slice(0, 18)
+                    : ''
+                  return `- ${t3} → ${ref}${brief ? `（${brief}）` : ''}`
+                })
+                pushed.clusterNote = [`上批聚类 ${members.length} 条：`, ...detail.slice(0, 8), ...(detail.length > 8 ? [`…还有 ${detail.length - 8} 条`] : [])].join('\n')
+              }
+              rmSync(pf, { force: true })
+            }
+          } catch { /* 对比失败不影响回执 */ }
+        } catch { /* 统计失败不影响回执 */ }
         return pushed
       }
       if (action === 'push-anchors') {
