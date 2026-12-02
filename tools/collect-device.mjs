@@ -8,14 +8,15 @@ import { readFileSync, readdirSync, statSync, mkdirSync, writeFileSync, rmSync }
 import { join, basename } from 'node:path'
 import { homedir } from 'node:os'
 import { zstdDecompressSync } from 'node:zlib'
+import { dataRoot, dshHome, mainArchive } from './data-root.mjs'
 
 const argOf = (name, fallback) => {
   const hit = process.argv.find((a) => a.startsWith(`--${name}=`))
   return hit ? hit.slice(name.length + 3) : fallback
 }
 const PER_WINDOW = Math.max(20, Number(argOf('per-window', '300')) || 300)
-const OUT = argOf('out', join(homedir(), '.dsh', 'xiaoyu-wake', 'collect'))
-const ROOT = join(homedir(), '.dsh', 'sessions')
+const OUT = argOf('out', join(dataRoot(), 'collect'))
+const ROOT = join(dshHome(), 'sessions')
 const CLAIM = ['users', 'user', 'assistant']
 
 const pad = (n) => String(n).padStart(2, '0')
@@ -147,7 +148,7 @@ mkdirSync(dir, { recursive: true })
 //   watermark.json 按会话记「审到第几条」，是提炼水位，不是收到水位。
 const sinceFile = join(OUT, '.since')
 const pendingFile = join(OUT, '.pending')
-const WM_DIR = join(homedir(), '.dsh', 'xiaoyu-wake')
+const WM_DIR = dataRoot()
 const wmFile = join(WM_DIR, 'watermark.json')
 function readWM() {
   try {
@@ -337,13 +338,13 @@ function newWords(text) {
   return out
 }
 function knownGrams() {
-  const dir = join(homedir(), '.dsh', 'xiaoyu-wake', 'anchors')
+  const dir = join(dataRoot(), 'anchors')
   const set = new Set()
   const eat = (t) => {
     for (const g of gramsOf(String(t))) set.add(g)
   }
   try {
-    eat(readFileSync(join(homedir(), 'Documents', 'deepseek-harness', 'default-workspace', 'xiaoyu', 'MEMORY.md'), 'utf8'))
+    eat(readFileSync(mainArchive(), 'utf8'))
   } catch { /* 档案读不到就只用锚点 */ }
   try {
     for (const f of readdirSync(dir)) {

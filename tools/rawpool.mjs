@@ -15,15 +15,16 @@ import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import { fileURLToPath } from 'node:url'
+import { dataRoot, dshHome } from './data-root.mjs'
 
 export const DEFAULT_CONFIG = { enabled: true, intervalMinutes: 2, keepDays: 7 }
 
 export function rootDir() {
-  return process.env.RAWPOOL_ROOT || path.join(os.homedir(), '.dsh', 'xiaoyu-wake', 'rawpool')
+  return process.env.RAWPOOL_ROOT || path.join(dataRoot(), 'rawpool')
 }
 
 export function sessionsDir() {
-  return process.env.RAWPOOL_SESSIONS || path.join(os.homedir(), '.dsh', 'sessions')
+  return process.env.RAWPOOL_SESSIONS || path.join(dshHome(), 'sessions')
 }
 
 function stateFile(root = rootDir()) {

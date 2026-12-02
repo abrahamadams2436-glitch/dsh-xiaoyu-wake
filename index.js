@@ -23,6 +23,7 @@ import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
 import { runRawPool } from './tools/rawpool.mjs'
+import { installAttachmentCache } from './attachment-cache.mjs'
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 
@@ -3190,6 +3191,26 @@ export function registerSkills(ctx) {
 
 export function apply(ctx, rawConfig) {
   const cfg = resolveConfig(rawConfig)
+  // 附件本地缓存：dsh-cos 的 readImage 每次都先回源，这里在服务实例上包一层「先本地、未命中再回源、回源后回写」。
+  // 不改 COS 插件；服务不存在/不是 COS 店/形状变了都静默跳过，绝不拦启动。
+  try {
+    const installCache = (attCtx) => {
+      try {
+        installAttachmentCache(attCtx, {
+          home: dshHome(),
+          config: rawConfig && typeof rawConfig === 'object' ? rawConfig.attachmentCache : undefined,
+          logger: ctx.logger,
+        })
+      } catch (e) {
+        try { ctx.logger?.warn?.(`xiaoyu-wake: 附件缓存层未装上：${String((e && e.message) || e).slice(0, 120)}`) } catch { /* 忽略 */ }
+      }
+    }
+    // 依赖注入：attachments 服务就绪才装，跟插件加载顺序无关；宿主没有 inject 就退回直接装。
+    if (typeof ctx.inject === 'function') ctx.inject(['attachments'], installCache)
+    else installCache(ctx)
+  } catch (e) {
+    try { ctx.logger?.warn?.(`xiaoyu-wake: 附件缓存层未装上：${String((e && e.message) || e).slice(0, 120)}`) } catch { /* 忽略 */ }
+  }
   // 数据根定在锚点目录的父级：所有数据文件都从这儿派生，配置挪锚点不会分家。
   DATA_ROOT = dataRoot(cfg)
   DATA_ERROR = null
@@ -5464,7 +5485,7 @@ async function applyConfigPatch(cfg, ctx, patch) {
   }
   const problems = hasSync ? syncProblems({ kind, folder, mirror, cos }) : []
   if (problems.length) return { ok: false, error: problems.join('；'), problems }
-  const textIn = (value, fallback) => (typeof value === 'string' ? value.trim() : fallback)
+  const textIn = (value, fallback) => (typeof value === 'string' && value.trim() ? value.trim() : fallback)
   const identity = textIn(patch.identity, cfg.identity)
   const memoryHint = textIn(patch.memoryHint, cfg.memoryHint)
   // 暗号已从插件撤除（只留在档案里，是记忆不是配置）。这里保留 cfg 的读取

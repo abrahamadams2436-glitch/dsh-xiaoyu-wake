@@ -20,6 +20,7 @@
 
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, relative, basename } from 'node:path'
+import { dataRoot } from './data-root.mjs'
 import { homedir } from 'node:os'
 
 const USAGE = `用法：node tools/find-history.mjs <关键词> [关键词2 …] [选项]
@@ -52,7 +53,7 @@ for (let i = 0; i < argv.length; i++) {
 }
 if (!words.length) { console.error(USAGE); process.exit(1) }
 
-const root = opts.dir || join(homedir(), '.dsh', 'xiaoyu-wake')
+const root = opts.dir || dataRoot()
 const subdirs = opts.all ? ['collect', 'anchors', 'journal'] : ['collect']
 
 /** 递归收集 .md 文件（跳过隐藏与缓存目录）。 */

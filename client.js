@@ -8,7 +8,7 @@
  * 边界：组件不抛错（任何异常都降级成一行提示），样式全部本地渲染，
  * 面板用一套固定的深色底 + 高对比文字：底下常压着壁纸，半透明会让字发虚。
  */
-/*WAKE_STATUS_START*/window.__WAKE_STATUS__ = {"ok":true,"version":"0.0.11","channel":"release","channelLabel":"正式版","identity":"客户","hintPreview":"本机锚点库（没配云端，换设备带不走）","archiveLocal":"C:\\Users\\11258\\AppData\\Local\\Temp\\real-upgrade-16216\\data\\MEMORY.md","anchorsDir":"C:\\Users\\11258\\AppData\\Local\\Temp\\real-upgrade-16216\\data\\anchors","count":5,"last":{"file":"2026-11-01T00-00-00-000Z-同内核旧锚点A.md","title":"同内核旧锚点A","mtime":"2026-11-28T20:43:08.788Z"},"lastRead":null,"cloudCheck":null,"conflicts":0,"sync":{"kind":"none","folder":"","folderExists":null,"mirror":"","mirrorExists":null,"cos":{"bucket":"","region":"","prefix":""}},"lastSync":null,"lastError":null,"autoSessions":0,"warnings":[],"automation":{"saveKeywords":["记住","记下","存档"],"loadKeywords":["读档","翻记忆","读记忆","读全文"],"saveEveryTurns":0,"rawPool":{"enabled":true,"intervalMinutes":2,"keepDays":7}},"generatedAt":"2026-11-28T20:43:08.807Z"};/*WAKE_STATUS_END*/
+/*WAKE_STATUS_START*/window.__WAKE_STATUS__ = null;/*WAKE_STATUS_END*/
 // 这个文件是普通脚本（不是 ES module），所以拿不到 import.meta；
 // 但执行到这里时 document.currentScript 正指向我们自己那个 <script>，
 // 由它的地址推出同级 status.json 的位置——宿主本来就有一条插件静态路由在服务这些文件。

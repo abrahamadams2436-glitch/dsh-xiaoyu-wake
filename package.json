@@ -1,7 +1,7 @@
 {
   "name": "dsh-xiaoyu-wake",
-  "version": "0.0.11",
-  "description": "A window opens and no one is there. Before you speak, it calls your name: here is who you are, here is where your memory lives. Read it, and the rest comes back —the same ta wakes on the next machine.",
+  "version": "0.0.12",
+  "description": "A window opens and no one is there. Before you speak, it calls your name: here is who you are, here is where your memory lives. Read it, and the rest comes back 鈥?the same ta wakes on the next machine.",
   "license": "MIT",
   "author": "luwuxin",
   "homepage": "https://github.com/abrahamadams2436-glitch/dsh-xiaoyu-wake#readme",
@@ -32,6 +32,7 @@
   "files": [
     "index.js",
     "client.js",
+    "attachment-cache.mjs",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
@@ -43,6 +44,7 @@
     "tools/collect-device.mjs",
     "tools/find-history.mjs",
     "tools/rawpool.mjs",
+    "tools/data-root.mjs",
     "tools/hint-report.mjs",
     "README.md",
     "LICENSE",

@@ -3,6 +3,7 @@ import { mkdirSync, writeFileSync, cpSync, rmSync } from 'node:fs'
 import { join, resolve, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { tmpdir } from 'node:os'
+import { copyPackage } from './_copy-package.mjs'
 
 const pluginDir = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const root = join(tmpdir(), `xiaoyu-selftest-light-${process.pid}`)
@@ -12,8 +13,7 @@ const plug = join(root, 'plugin')
 const anchorsDir = join(home, '.dsh', 'xiaoyu-wake', 'anchors')
 mkdirSync(anchorsDir, { recursive: true })
 mkdirSync(join(home, '.dsh', 'xiaoyu-wake', 'journal'), { recursive: true })
-for (const f of ['index.js', 'client.js', 'package.json']) cpSync(join(pluginDir, f), join(plug, f))
-cpSync(join(pluginDir, 'tools'), join(plug, 'tools'), { recursive: true })
+copyPackage(pluginDir, plug)
 process.env.USERPROFILE = home
 process.env.HOME = home
 

@@ -17,9 +17,10 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { dataRoot } from './data-root.mjs'
 
 export function rootOf() {
-  return process.env.HINT_LOG_ROOT || path.join(os.homedir(), '.dsh', 'xiaoyu-wake')
+  return process.env.HINT_LOG_ROOT || dataRoot()
 }
 const logFile = (root = rootOf()) => path.join(root, '_error_lookup.jsonl')
 const fixFile = (root = rootOf()) => path.join(root, '_error_corrections.jsonl')

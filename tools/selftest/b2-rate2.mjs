@@ -2,10 +2,10 @@
 import { findHints } from '../../index.js'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { homedir } from 'node:os'
+import { dataRoot } from '../data-root.mjs'
 
-const cfg = { anchorsDir: join(homedir(), '.dsh', 'xiaoyu-wake', 'anchors') }
-const jdir = join(homedir(), '.dsh', 'xiaoyu-wake', 'journal')
+const cfg = { anchorsDir: join(dataRoot(), 'anchors') }
+const jdir = join(dataRoot(), 'journal')
 
 const lines = []
 for (const f of readdirSync(jdir).filter((x) => x.endsWith('.md'))) {
