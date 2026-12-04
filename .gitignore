@@ -1,4 +1,4 @@
-node_modules/
+﻿node_modules/
 *.log
 *.tgz
 .DS_Store
@@ -6,3 +6,5 @@ Thumbs.db
 status.json
 __pycache__/
 *.bak-*
+backups/
+dist/

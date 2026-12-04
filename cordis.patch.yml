@@ -1,3 +1,10 @@
+# 记忆内核：插入自己一行，不改任何既有行。
+# sync.bucket 不在这里写死：装完后在插件配置里填自己的桶（也可以用环境变量
+# DSH_COS_BUCKET，或让插件读 profile 里 dsh-cos 的 bucket）。三者都没有就只跑本地。
 - insert:
-    - id: xiaoyu-wake
+    - id: xiaoyu-mem-v4
       name: dsh-xiaoyu-wake
+      config:
+        takeover: true
+        card: true
+        migrate: true

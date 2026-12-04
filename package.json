@@ -1,8 +1,16 @@
 {
   "name": "dsh-xiaoyu-wake",
-  "version": "0.0.12",
-  "description": "A window opens and no one is there. Before you speak, it calls your name: here is who you are, here is where your memory lives. Read it, and the rest comes back 鈥?the same ta wakes on the next machine.",
-  "license": "MIT",
+  "version": "1.0.0",
+  "description": "记忆内核（v4）：事件层 / 条目层 / 锚点层，跨设备同步，语义检索内嵌",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js"
+  },
+  "engines": {
+    "dsh": ">=0.2.0"
+  },
   "author": "luwuxin",
   "homepage": "https://github.com/abrahamadams2436-glitch/dsh-xiaoyu-wake#readme",
   "repository": {
@@ -16,39 +24,15 @@
     "dsh",
     "dsh-plugin",
     "memory",
-    "agent-identity",
-    "cos"
+    "xiaoyu"
   ],
-  "engines": {
-    "dsh": ">=0.2.0"
-  },
-  "type": "module",
-  "exports": {
-    ".": "./index.js",
-    "./client": "./client.js",
-    "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg"
-  },
+  "license": "MIT",
   "files": [
     "index.js",
     "client.js",
-    "attachment-cache.mjs",
+    "src",
     "cordis.patch.yml",
-    "locale/*.json",
-    "icon.svg",
-    "docs",
-    "skills",
-    "templates",
-    "DISCIPLINE.md",
-    "discipline.json",
-    "tools/collect-device.mjs",
-    "tools/find-history.mjs",
-    "tools/rawpool.mjs",
-    "tools/data-root.mjs",
-    "tools/hint-report.mjs",
-    "README.md",
-    "LICENSE",
-    "tools/selftest/"
+    "assets"
   ],
   "dsh": {
     "bundle": {
@@ -61,9 +45,5 @@
         "@deepseek-ai/dsh-client-ui-conversation"
       ]
     }
-  },
-  "scripts": {
-    "selftest": "node tools/selftest/run-all.mjs",
-    "prepack": "node tools/strip-status.mjs && node tools/sync-skeleton.mjs && node tools/prepack-check.mjs"
   }
 }
