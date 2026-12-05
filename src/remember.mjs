@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { saveAnchor } from './anchor.mjs'
 import { appendEntry, appendRule } from './maindoc.mjs'
 
-export function remember({ root, mainFile, anchorsDir, device, args, log, rule = false }) {
+export function remember({ root, mainFile, anchorsDir, device, args, log, rule = false, session = '' }) {
   const title = String(args?.title || '').trim()
   const body = String(args?.body || '').trim()
   if (!title || !body) return { ok: false, reason: '标题与正文都不能为空' }
@@ -21,6 +21,7 @@ export function remember({ root, mainFile, anchorsDir, device, args, log, rule =
     scene: args?.scene || '',
     device,
     supersedes: args?.supersedes || '',
+    session,
   })
   if (!a.ok) return { ok: false, reason: a.reason || '锚点没写成' }
   const before = readFileSync(mainFile, 'utf8')

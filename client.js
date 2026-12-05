@@ -1,4 +1,4 @@
-/*WAKE_STATUS_START*/window.__WAKE_STATUS__={"ok":false};/*WAKE_STATUS_END*/
+window.__WAKE_STATUS__={"ok":false};
 // 挂对话输入框下面：折叠是一条状态栏，展开是同步状态、最近锚点和配置。
 // 状态由宿主写进上面的标记区（src/client-status.mjs），这里只读；
 // 保存配置走命令通道 /xiaoyu-config（这个构建里插件没有自己的 HTTP 路由）。

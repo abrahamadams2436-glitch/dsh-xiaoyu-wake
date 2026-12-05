@@ -1,4 +1,4 @@
-# dsh-xiaoyu-wake 1.0.1
+# dsh-xiaoyu-wake 1.0.3
 
 唤醒插件的记忆内核重构版。
 

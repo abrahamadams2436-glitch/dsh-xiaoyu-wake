@@ -41,7 +41,7 @@ export const inject = ['tools', 'systemPrompt']
 const TEXT = (t) => [{ type: 'text', text: t }]
 
 export function apply(ctx, config = {}) {
-  const BUILD = '2026-12-04T21:35'
+  const BUILD = '2026-12-05T14:00'
   let PLUGIN_VERSION = ''
   try { PLUGIN_VERSION = JSON.parse(readFileSync(fileURLToPath(new URL('./package.json', import.meta.url)), 'utf8')).version || '' } catch { /* 读不到就当空 */ }
   const root = config.dataRoot || join(homedir(), '.dsh', 'xiaoyu-wake', 'data')
@@ -180,6 +180,7 @@ export function apply(ctx, config = {}) {
       if (role === 'user') void hintSkills(root, text).catch(() => {})
       indexCache = null
       scheduleIdleConsolidate()
+      schedulePush()
       // journal：按旧格式写流水（默认写自己的目录，接管时才指向旧库）
       if (config.journal !== false) {
         try {
@@ -496,13 +497,16 @@ export function apply(ctx, config = {}) {
   let pushTimer = null
   schedulePush = () => {
     if (pushTimer) return
+    const delayMs = Math.max(0, Number(config.pushDelayMs) || 90 * 1000)
+    log({ why: 'push-armed', delayMs })
     pushTimer = setTimeout(async () => {
       pushTimer = null
       try {
         const r = await doPush('debounced')
         if (!r || r.ok === false) log({ why: 'auto-push-skip', reason: (r && r.reason) || 'unknown' })
+        else log({ why: 'auto-push-done', trigger: 'debounced', uploaded: r.uploaded || 0, anchorsUploaded: r.anchorsUploaded || 0 })
       } catch (err) { log({ why: 'auto-push-err', err: String(err && err.message || err) }) }
-    }, Number(config.pushDelayMs) || 90 * 1000)
+    }, delayMs)
     pushTimer.unref?.()
   }
 
@@ -704,10 +708,11 @@ export function apply(ctx, config = {}) {
           return TEXT(`已存：${v.file}｜主档行 ${v.id}${v.duplicated ? '（已存在，未重复写）' : ''}`)
         },
       },
-      async execute(args) {
+      async execute(args, toolCtx) {
+        const sid = String((toolCtx && toolCtx.agent && toolCtx.agent.id) || '').slice(0, 40)
         try {
-          const out = await remember({ root, mainFile: MAIN, anchorsDir: ANCHORS, device, args, log, rule: Boolean(args?.rule) })
-          if (out && out.ok) { indexCache = null; warmIndex('after-remember') }
+          const out = await remember({ root, mainFile: MAIN, anchorsDir: ANCHORS, device, args, log, rule: Boolean(args?.rule), session: sid })
+          if (out && out.ok) { indexCache = null; warmIndex('after-remember'); schedulePush() }
           return out
         } catch (err) { return { ok: false, reason: String(err && err.message || err) } }
       },
@@ -790,11 +795,12 @@ export function apply(ctx, config = {}) {
             return TEXT(`已存锚点：${v.file}${v.duplicated ? '（已存在）' : ''}`)
           },
         },
-        async execute(args) {
+        async execute(args, toolCtx) {
+          const sid = String((toolCtx && toolCtx.agent && toolCtx.agent.id) || '').slice(0, 40)
           // 取证：宿主到底把什么参数交过来了（长正文曾被吞成空对象）
           log({ why: 'anchor-save-args', keys: Object.keys(args || {}), titleLen: String(args?.title || '').length, bodyLen: String(args?.body || '').length })
-          const out = await remember({ root, mainFile: MAIN, anchorsDir: ANCHORS, device, args, log, rule: Boolean(args?.rule) })
-          if (out && out.ok) { indexCache = null; warmIndex('after-remember') }
+          const out = await remember({ root, mainFile: MAIN, anchorsDir: ANCHORS, device, args, log, rule: Boolean(args?.rule), session: sid })
+          if (out && out.ok) { indexCache = null; warmIndex('after-remember'); schedulePush() }
           return out
         },
       })
@@ -1016,7 +1022,8 @@ export function apply(ctx, config = {}) {
         name: 'xiaoyu-mem:card',
         order: 951,
         interpolate: false,
-        text: () => {
+        text: (cardCtx) => {
+          const cardSession = String((cardCtx && cardCtx.scope && cardCtx.scope.id) || (cardCtx && cardCtx.agent && cardCtx.agent.id) || '').slice(0, 40)
           try {
             const a = archiveCache && archiveCache.ok ? archiveCache : loadArchive()
             let extra = ''
@@ -1092,7 +1099,7 @@ export function apply(ctx, config = {}) {
               const sc = readSkillConflicts(root)
               if (sc) lifeText += `\n\n【技能冲突】${sc} 条，看 conflicts/，说留哪个。`
             } catch { /* 忽略 */ }
-            return head + conflictText + hintText + flowText + skillHint + lifeText + '\n\n' + renderCard(store, root)
+            return head + conflictText + hintText + flowText + skillHint + lifeText + '\n\n' + renderCard(store, root, { session: cardSession })
           } catch (err) { log({ why: 'card', err: String(err && err.message || err) }); return '' }
         },
       })
@@ -1119,11 +1126,12 @@ export function apply(ctx, config = {}) {
           return TEXT(['情境：' + (now.doing ? now.doing.text : '（空）'), '悬着 ' + now.open.length + ' 件：' + (now.open.map((x) => x.text).join('；') || '（无）')].join('\n'))
         },
       },
-      async execute(args) {
+      async execute(args, toolCtx) {
+        const sid = String((toolCtx && toolCtx.agent && toolCtx.agent.id) || '').slice(0, 40)
         try {
           let closed = 0
-          if (args?.doing !== undefined) setDoing(root, String(args.doing || ''), device)
-          if (args?.open) addOpen(root, String(args.open), device)
+          if (args?.doing !== undefined) setDoing(root, String(args.doing || ''), device, sid)
+          if (args?.open) addOpen(root, String(args.open), device, sid)
           if (args?.close) closed = closeOpen(root, String(args.close))
           log({ why: 'state', closed })
           // 效果优先：状态一改就推，换设备马上能看到（只传这一个几 KB 的小文件）
@@ -1237,15 +1245,22 @@ export function apply(ctx, config = {}) {
     const t = setInterval(runConsolidate, 3 * 60 * 1000)
     t.unref?.()
     // 热重载清理：不清理会堆出多个实例，各自持有监听与定时器（实测过）
+    let disposed = false
+    let startupTimer = null
     if (typeof ctx.effect === 'function') {
       ctx.effect(() => () => {
+        disposed = true
         try { offEvent?.() } catch { /* 忽略 */ }
         for (const h of [t, st2, statusTimer]) { try { clearInterval(h) } catch { /* 忽略 */ } }
+        // 一次性定时器也要清：不清的话旧实例的防抖会在新实例 startup pull 之前抢着推（12-05 实测）
+        for (const h of [pushTimer, idleTimer, retryTimer, startupTimer]) { try { if (h) clearTimeout(h) } catch { /* 忽略 */ } }
       }, 'xiaoyu-wake: cleanup')
     }
     log({ why: 'plugin-start', root, device, build: BUILD })
-    // 开窗自动拉：先并集，再补推本地没上去的
-    setTimeout(async () => {
+    // 开窗自动拉：先并集，再补推本地没上去的。已被替换的实例不许再跑这一轮——
+    // 重载时旧实例的启动链还在后台跑，实测会多出一次 pull+push（12-05）。
+    startupTimer = setTimeout(async () => {
+      if (disposed) return
       try {
         // 升级迁移：新库是空的、旧库有东西 → 先迁进来，再谈同步
         if (config.migrate !== false && store.stats().events === 0 && !migrationState(root)) {
@@ -1261,7 +1276,9 @@ export function apply(ctx, config = {}) {
           device = d.code
           log({ why: 'device-assigned', code: d.code, source: d.source })
         }
-        await doPull('startup'); loadArchive(); warmIndex('startup'); await doPush('startup'); pushStatus()
+        await doPull('startup')
+        if (disposed) return
+        loadArchive(); warmIndex('startup'); await doPush('startup'); pushStatus()
         // 技能向量：启动时补一遍，之后每轮触发直接用
         void (async () => {
           try {

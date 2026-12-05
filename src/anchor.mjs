@@ -5,7 +5,7 @@ import { hashOf } from './store.mjs'
 import { stampOf } from './time.mjs'
 
 
-export function saveAnchor(dir, { title, body, topic = '事件', kind = '事', cue = '', scene = '', tags = '', device = '', supersedes = '' }) {
+export function saveAnchor(dir, { title, body, topic = '事件', kind = '事', cue = '', scene = '', tags = '', device = '', supersedes = '', session = '' }) {
   const t = String(title || '').trim()
   const b = String(body || '').trim()
   if (!t || !b) return { ok: false, reason: '标题与正文都不能为空' }
@@ -23,6 +23,7 @@ export function saveAnchor(dir, { title, body, topic = '事件', kind = '事', c
     tags ? `> 标签：${tags}` : '',
     cue ? `> 线索：${cue}` : '',
     scene ? `> 场景：${scene}` : '',
+    session ? `> 会话：${session}` : '',
     device ? `> 设备：${device}` : '',
     supersedes ? `> 取代：${supersedes}` : '',
   ].filter(Boolean)

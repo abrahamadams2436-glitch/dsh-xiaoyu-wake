@@ -1,49 +1,49 @@
 {
-  "name": "dsh-xiaoyu-wake",
-  "version": "1.0.1",
-  "description": "记忆内核（v4）：事件层 / 条目层 / 锚点层，跨设备同步，语义检索内嵌",
-  "type": "module",
-  "main": "index.js",
-  "exports": {
-    ".": "./index.js",
-    "./client": "./client.js"
-  },
-  "engines": {
-    "dsh": ">=0.2.0"
-  },
-  "author": "luwuxin",
-  "homepage": "https://github.com/abrahamadams2436-glitch/dsh-xiaoyu-wake#readme",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/abrahamadams2436-glitch/dsh-xiaoyu-wake.git"
-  },
-  "bugs": {
-    "url": "https://github.com/abrahamadams2436-glitch/dsh-xiaoyu-wake/issues"
-  },
-  "keywords": [
-    "dsh",
-    "dsh-plugin",
-    "memory",
-    "xiaoyu"
-  ],
-  "license": "MIT",
-  "files": [
-    "index.js",
-    "client.js",
-    "src",
-    "cordis.patch.yml",
-    "assets"
-  ],
-  "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    },
-    "client": {
-      "platform": "web",
-      "immediately": true,
-      "inject": [
-        "@deepseek-ai/dsh-client-ui-conversation"
-      ]
-    }
-  }
+    "name":  "dsh-xiaoyu-wake",
+    "version":  "1.0.3",
+    "description":  "记忆内核（v4）：事件层 / 条目层 / 锚点层，跨设备同步，语义检索内嵌",
+    "type":  "module",
+    "main":  "index.js",
+    "exports":  {
+                    ".":  "./index.js",
+                    "./client":  "./client.js"
+                },
+    "engines":  {
+                    "dsh":  "\u003e=0.2.0"
+                },
+    "author":  "luwuxin",
+    "homepage":  "https://github.com/abrahamadams2436-glitch/dsh-xiaoyu-wake#readme",
+    "repository":  {
+                       "type":  "git",
+                       "url":  "git+https://github.com/abrahamadams2436-glitch/dsh-xiaoyu-wake.git"
+                   },
+    "bugs":  {
+                 "url":  "https://github.com/abrahamadams2436-glitch/dsh-xiaoyu-wake/issues"
+             },
+    "keywords":  [
+                     "dsh",
+                     "dsh-plugin",
+                     "memory",
+                     "xiaoyu"
+                 ],
+    "license":  "MIT",
+    "files":  [
+                  "index.js",
+                  "client.js",
+                  "src",
+                  "cordis.patch.yml",
+                  "assets"
+              ],
+    "dsh":  {
+                "bundle":  {
+                               "patch":  "./cordis.patch.yml"
+                           },
+                "client":  {
+                               "platform":  "web",
+                               "immediately":  true,
+                               "inject":  [
+                                              "@deepseek-ai/dsh-client-ui-conversation"
+                                          ]
+                           }
+            }
 }
