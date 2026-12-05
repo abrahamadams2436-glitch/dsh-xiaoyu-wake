@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, readFileSync, existsSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { pushSkills, pullSkills, readSkillConflicts } from '../src/skill-sync.mjs'
+import { pushSkills, pullSkills, readSkillConflicts, addTombstones } from '../src/skill-sync.mjs'
 
 const mk = () => mkdtempSync(join(tmpdir(), 'wake-sksync-'))
 const fakeCloud = () => {
@@ -58,5 +58,34 @@ test('pull：内容相同不产生冲突', async () => {
   const r = await pullSkills(cloud, root, { conflictDir: join(root, 'conflicts') })
   assert.equal(r.added, 0)
   assert.equal(r.conflicts, 0)
+  rmSync(root, { recursive: true, force: true })
+})
+
+test('墓碑：进墓碑的名字不上传，本地还留着也跳过', async () => {
+  const root = mk()
+  writeSkill(root, 'keep', '---\nname: keep\n---\nKEEP')
+  writeSkill(root, 'gone', '---\nname: gone\n---\nGONE')
+  const cloud = fakeCloud()
+  const names = await addTombstones(cloud, root, ['gone'])
+  assert.deepEqual(names, ['gone'])
+  assert.ok(cloud.m.has('state/skill-tombstones.json'), '墓碑要写到云端')
+  const r = await pushSkills(cloud, root)
+  assert.equal(r.uploaded, 1, '只传没进墓碑的那个')
+  assert.ok(cloud.m.has('skills/keep.md'))
+  assert.equal(cloud.m.has('skills/gone.md'), false)
+  rmSync(root, { recursive: true, force: true })
+})
+
+test('墓碑：云端被别的设备推回来也不接收，并删掉本地目录', async () => {
+  const root = mk()
+  const cloud = fakeCloud()
+  await addTombstones(cloud, root, ['gone'])
+  writeSkill(root, 'gone', '---\nname: gone\n---\nLOCAL OLD')
+  cloud.m.set('skills/gone.md', Buffer.from('---\nname: gone\n---\nLOCAL OLD'))
+  const r = await pullSkills(cloud, root, { conflictDir: join(root, 'conflicts') })
+  assert.equal(r.added, 0)
+  assert.equal(r.conflicts, 0, '墓碑命中的不报冲突')
+  assert.equal(r.removed, 1)
+  assert.equal(existsSync(join(root, 'skills', 'gone')), false, '本地目录要被删掉')
   rmSync(root, { recursive: true, force: true })
 })

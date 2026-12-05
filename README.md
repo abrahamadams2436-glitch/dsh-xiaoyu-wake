@@ -1,9 +1,12 @@
-# dsh-xiaoyu-wake 1.0.0-test.17
+# dsh-xiaoyu-wake 1.0.1
 
 唤醒插件的记忆内核重构版。
 
 - 三层记忆：事件（原文）/ 条目（观察）/ 锚点（反思）
-- 跨设备同步：事件 + 主档 + 锚点，先删 → 再并 → 后传
+- 跨设备同步：事件 + 主档 + 锚点 + 技能，先删 → 再并 → 后传
+- 技能带墓碑：删掉的技能名字记进 `state/skill-tombstones.json`（本地与云端各一份），此后不再上传、也不再被别的设备拉回来；要重立同名技能，先把名字从墓碑里删掉
+- 面板两个时间：「上次推送 / 上次拉取」分开记，写进 `state/last-sync.json`，重启不丢；只关心里面那个「上次」会被当成同步时间的人，不再被它骗
+- 日志按大小切：`plugin.log` 超过 2 MB 就改名成 `plugin.log.1`（覆盖旧的），只留两份，总量封顶 4 MB
 - 语义检索：内嵌 bge-small-zh，onnxruntime-web（WASM）+ 纯 JS 分词；运行环境以 `assets/runtime.tar.gz` 随包分发，首次启动解压到 `$DSH_HOME/xiaoyu-wake/runtime`，包版本变化时自动重解
 
 ## 安装
@@ -43,6 +46,12 @@
 - **桶**：`config.sync.bucket` → 环境变量 `DSH_COS_BUCKET` → profile 里 dsh-cos 的 bucket，取第一个非空。都没有就只跑本地，`mem_status` 会写出来。
 - **凭据**：宿主 credentials 里要有 `DSH_COS_SECRET_ID` / `DSH_COS_SECRET_KEY`。缺了同样只跑本地。
 - **主档**：不存在时自动建目录并从云端整份回填，不需要先放空文件。
+
+## 工具
+
+- 记忆：`mem_recall`（按线索翻）、`mem_open`（展开一条原文）、`mem_remember`（写一条锚点）、`mem_forget`（立墓碑）、`mem_state`（当场记下在做与悬着的）、`mem_status`（体检）、`mem_sync`（`push` / `pull` / `lint`）
+- 技能：`skill_list`、`skill_save`、`skill_promote`、`skill_used`、`mem_flow`
+- 旧名兼容：`anchor_list` / `anchor_save` / `anchor_cloud` / `archive_status` / `journal_log` / `review_done`，都指向新的实现
 
 ## 升级注意
 

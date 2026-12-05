@@ -1,4 +1,4 @@
-/*WAKE_STATUS_START*/window.__WAKE_STATUS__={"ok":true,"build":"2026-12-04T21:35","version":"1.0.0","device":"a9f2","events":7496,"items":1024,"high":147,"anchors":429,"sync":{"kind":"cos","bucket":"xiaoyu-1533955106","region":"ap-chongqing","prefix":"xiaoyu/mem-v4/","folder":"","mirror":"","secretIdRef":"DSH_COS_SECRET_ID","secretKeyRef":"DSH_COS_SECRET_KEY"},"syncRaw":{"kind":["cos"],"bucket":"xiaoyu-1533955106","region":"ap-chongqing","prefix":"xiaoyu/mem-v4/","folder":"","mirror":""},"flowRetainDays":15,"cloudRetainDays":90,"card":true,"saveKeywords":[],"loadKeywords":[],"lastSaved":"20:50","lastSync":"13:55 推 2","recent":[{"title":"技能机制五步落地-轨迹候选+向量触发+云端同步+规则区","when":"2026-12-04T13:33:25.251Z"},{"title":"技能候选只从成功轨迹来，不扫历史结论","when":"2026-12-04T13:33:19.503Z"},{"title":"技能候选只从成功轨迹来，不扫历史结论","when":"2026-12-04T13:32:55.395Z"},{"title":"技能机制第1步落地-设计定稿在-skill-design-v1","when":"2026-12-04T13:21:38.063Z"},{"title":"他手动删的配置不要自动恢复","when":"2026-12-04T12:51:08.545Z"}]};/*WAKE_STATUS_END*/
+/*WAKE_STATUS_START*/window.__WAKE_STATUS__={"ok":false};/*WAKE_STATUS_END*/
 // 挂对话输入框下面：折叠是一条状态栏，展开是同步状态、最近锚点和配置。
 // 状态由宿主写进上面的标记区（src/client-status.mjs），这里只读；
 // 保存配置走命令通道 /xiaoyu-config（这个构建里插件没有自己的 HTTP 路由）。
@@ -241,7 +241,8 @@ window.__ModuleLoader__.load({
             h('span', { style: S.muted }, '同步'),
             h('span', null, targetOf(s)),
             s.lastSaved ? h('span', { style: S.muted }, `上次保存 ${s.lastSaved}`) : null,
-            s.lastSync ? h('span', { style: S.muted }, `上次 ${s.lastSync}`) : null,
+            s.lastSync ? h('span', { style: S.muted }, `上次推送 ${s.lastSync}`) : null,
+            s.lastPull ? h('span', { style: S.muted }, `上次拉取 ${s.lastPull}`) : null,
             s.lastError ? h('span', { style: { color: '#d9534f' } }, `错误 ${s.lastError}`) : null,
             h('button', { style: BTN, onClick: (e) => { e.stopPropagation(); openForm() } }, '改配置'),
           ),

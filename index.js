@@ -58,7 +58,16 @@ export function apply(ctx, config = {}) {
   let scheduleIdleConsolidate = () => { /* 由 try 块内赋值 */ }
   let doPush = async () => ({ ok: false, reason: 'not-ready' })
   mkdirSync(root, { recursive: true })
-  const log = (o) => { try { appendFileSync(join(root, 'plugin.log'), JSON.stringify({ at: new Date().toISOString(), ...o }) + '\n') } catch { /* 日志失败不影响主流程 */ } }
+  // 日志按大小切：超过 2 MB 就把 plugin.log 改名成 plugin.log.1（覆盖旧的），只留两份。
+  // 尺度依据：最坏单日（装插件/排查那种）实测约 480 KB，2 MB 给到 4 倍余量，留 2 份总量封顶 4 MB。
+  const LOG_FILE = join(root, 'plugin.log')
+  const LOG_MAX = 2 * 1024 * 1024
+  const log = (o) => {
+    try {
+      try { if (statSync(LOG_FILE).size > LOG_MAX) renameSync(LOG_FILE, LOG_FILE + '.1') } catch { /* 文件还没建，跳过 */ }
+      appendFileSync(LOG_FILE, JSON.stringify({ at: new Date().toISOString(), ...o }) + '\n')
+    } catch { /* 日志失败不影响主流程 */ }
+  }
 
   const store = openStore(root)
 
@@ -148,7 +157,10 @@ export function apply(ctx, config = {}) {
         } catch { /* 忽略 */ }
       }
       if (role === 'user' && CORRECT_WORDS.test(text)) {
-        const last = readFileSync(join(root, 'state', 'usages.jsonl'), 'utf8').trim().split('\n').filter(Boolean).slice(-3)
+        // usages.jsonl 第一次用到时还不存在，读它会 ENOENT —— 以前没包 try，
+        // 一个「不对」就让整轮事件没写进库（2026-12-04 实测）。
+        let last = []
+        try { last = readFileSync(join(root, 'state', 'usages.jsonl'), 'utf8').trim().split('\n').filter(Boolean).slice(-3) } catch { last = [] }
         for (const l of last) { try { const r = JSON.parse(l); if (r.kind === 'confirmed') { revokeUse(root, r.id); log({ why: 'used-revoked', id: r.id }) } } catch { /* 忽略 */ } }
       }
       const st = stateOf(sid)
@@ -339,7 +351,12 @@ export function apply(ctx, config = {}) {
       idRef: config.sync?.secretIdRef || 'DSH_COS_SECRET_ID',
       keyRef: config.sync?.secretKeyRef || 'DSH_COS_SECRET_KEY',
     }
-    let lastSyncLabel = ''
+    const LAST_SYNC_FILE = join(root, 'state', 'last-sync.json')
+    const readLastSync = () => { try { return JSON.parse(readFileSync(LAST_SYNC_FILE, 'utf8')) } catch { return {} } }
+    const writeLastSync = () => { try { mkdirSync(join(root, 'state'), { recursive: true }); writeFileSync(LAST_SYNC_FILE, JSON.stringify({ push: lastSyncLabel, pull: lastPullLabel, at: new Date().toISOString() }), 'utf8') } catch { /* 忽略 */ } }
+    const __lastSync = readLastSync()
+    let lastSyncLabel = String(__lastSync.push || '')
+    let lastPullLabel = String(__lastSync.pull || '')
     const cloudOf = async () => {
       // 测试可注入假云端；生产走真 COS
       if (typeof config.cloudFactory === 'function') return config.cloudFactory()
@@ -404,6 +421,8 @@ export function apply(ctx, config = {}) {
           log({ why: 'auto-pull', backend: name, trigger: why, ...r, anchorsAdded: a.added })
         } catch (err) { log({ why: 'auto-pull-err', backend: name, err: String(err && err.message || err) }) }
       }
+      lastPullLabel = `${String(new Date().getHours()).padStart(2, '0')}:${String(new Date().getMinutes()).padStart(2, '0')} 拉 ${sum.eventsAdded}`
+      writeLastSync()
       folderExport()
       return { ok: true, ...sum }
     }
@@ -454,7 +473,8 @@ export function apply(ctx, config = {}) {
           log({ why: 'auto-push', backend: name, trigger: why, uploaded: r.uploaded, conflicts: r.conflicts, anchorsUploaded: a.uploaded })
         } catch (err) { log({ why: 'auto-push-err', backend: name, err: String(err && err.message || err) }) }
       }
-      lastSyncLabel = `${new Date().toISOString().slice(11, 16)} 推 ${sum.uploaded}${sum.conflicts ? ` 冲突 ${sum.conflicts}` : ''}`
+      lastSyncLabel = `${String(new Date().getHours()).padStart(2, '0') + ':' + String(new Date().getMinutes()).padStart(2, '0')} 推 ${sum.uploaded}${sum.conflicts ? ` 冲突 ${sum.conflicts}` : ''}`
+      writeLastSync()
       folderExport()
       if (store.readPending && store.readPending().length) scheduleRetry()
       else retryAttempt = 0
@@ -623,6 +643,7 @@ export function apply(ctx, config = {}) {
           loadKeywords: LOAD_WORDS,
           lastSaved,
           lastSync: lastSyncLabel,
+          lastPull: lastPullLabel,
           recent: recentAnchors(),
         }
         const r = inlineStatus(clientFile, status)
