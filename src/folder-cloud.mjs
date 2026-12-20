@@ -16,6 +16,7 @@ export function folderCloud(root) {
   const put = async (key, buf, opts = {}) => {
     const f = fileOf(key)
     if (!f) return { ok: false, status: 400 }
+    if (opts.forbidOverwrite && existsSync(f)) return { ok: false, status: 409 }
     mkdirSync(dirname(f), { recursive: true })
     if (opts.ifMatch) {
       try {

@@ -4,10 +4,11 @@ import { existsSync, mkdirSync, appendFileSync, readFileSync, readdirSync, renam
 import { dirname, join } from 'node:path'
 import { homedir, hostname } from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { dayOf, ymdhm } from './src/time.mjs'
 import { openStore } from './src/store.mjs'
 import { encodeEvent } from './src/encode.mjs'
-import { consolidate, loadItems, quarantineBad } from './src/consolidate.mjs'
-import { readNow, setDoing, addOpen, closeOpen } from './src/now.mjs'
+import { loadItems, quarantineBad } from './src/consolidate.mjs'
+import { readNow, setDoing, addOpen, closeOpen, migrateClosed, pruneClosed, expireOpen } from './src/now.mjs'
 import { buildIndex, query } from './src/index.mjs'
 import { buildVectors, vectorRanks } from './src/vector.mjs'
 import { detectLandmarks } from './src/landmark.mjs'
@@ -32,19 +33,37 @@ import { extractFlows, listFlows, findFlow, dismissFlow, acceptFlow, addTrajecto
 import { ensureSkillVector, hintSkills, readSkillHint, duplicateOf, competitionHints } from './src/skill-vector.mjs'
 import { pushSkills, pullSkills, readSkillConflicts } from './src/skill-sync.mjs'
 import { renderCard } from './src/card.mjs'
+import { createLlm } from './src/llm.mjs'
+import { buildDayEpisodes, backfillEpisodes } from './src/episode.mjs'
+import { judgeUse, recordInfluence } from './src/use-judge.mjs'
+import { runDistill, listDrafts, scoreItems } from './src/distill.mjs'
 import { readArchive } from './src/archive.mjs'
+import { readTombstones, readTombstoneIds, applyTombstones } from './src/merge.mjs'
+import { readLastRecall, writeLastRecall, clearLastRecall, clearStaleRecall } from './src/recall-state.mjs'
 import { recordUse, revokeUse, lastUsedMap, planSink, coolingGate, applySink, listPendingSink } from './src/forget.mjs'
 
 // 要注册工具就必须声明依赖；缺这行 ctx.tools 取值会抛（已栽过两次）。
 export const inject = ['tools', 'systemPrompt']
 
 const TEXT = (t) => [{ type: 'text', text: t }]
+// 工具输出一律用本地时间；存储仍是 UTC。旧数据不用迁，读的时候换过来。
+const whenLabel = (v) => {
+  const s = String(v || '')
+  if (!s) return ''
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s
+  const t = Date.parse(s)
+  return Number.isFinite(t) ? ymdhm(t) : s
+}
 
 export function apply(ctx, config = {}) {
-  const BUILD = '2026-12-05T14:00'
+  const BUILD = '2026-12-20T23:55'
   let PLUGIN_VERSION = ''
   try { PLUGIN_VERSION = JSON.parse(readFileSync(fileURLToPath(new URL('./package.json', import.meta.url)), 'utf8')).version || '' } catch { /* 读不到就当空 */ }
   const root = config.dataRoot || join(homedir(), '.dsh', 'xiaoyu-wake', 'data')
+  // 未闭合默认 24h 自动过期：不靠当前窗口有没有意识到，过期就关并同步。
+  const OPEN_TTL_HOURS = Number(config.openTtlHours) > 0 ? Number(config.openTtlHours) : 24
+  // 后台段记忆/蒸馏/使用判据统一走 DSH 自己的模型服务；不读第三方 key，也不写死接口。
+  const llm = createLlm(ctx, config)
   // 接管开关：关时只写自己的副本；开时才碰旧库的目录与权威键。
   const TAKEOVER = config.takeover === true
   // 注册工具用的安全入口：同名已存在时记一行、跳过，绝不让启动挂掉。
@@ -55,7 +74,7 @@ export function apply(ctx, config = {}) {
     }
   }
   let schedulePush = () => { /* 由 try 块内赋值 */ }
-  let scheduleIdleConsolidate = () => { /* 由 try 块内赋值 */ }
+  let scheduleIdleEpisodes = () => { /* 由 try 块内赋值 */ }
   let doPush = async () => ({ ok: false, reason: 'not-ready' })
   mkdirSync(root, { recursive: true })
   // 日志按大小切：超过 2 MB 就把 plugin.log 改名成 plugin.log.1（覆盖旧的），只留两份。
@@ -68,6 +87,8 @@ export function apply(ctx, config = {}) {
       appendFileSync(LOG_FILE, JSON.stringify({ at: new Date().toISOString(), ...o }) + '\n')
     } catch { /* 日志失败不影响主流程 */ }
   }
+  // 情节层内部按旧接口传字符串（实验脚本直接打印），进插件日志前包成对象。
+  const epLog = (s) => log(typeof s === 'string' ? { why: 'episode-item', msg: s } : s)
 
   const store = openStore(root)
 
@@ -131,30 +152,45 @@ export function apply(ctx, config = {}) {
       const role = event.type === 'user/message' ? 'user' : 'assistant'
       // 被想起的判定：我把它写进回复里，才算「确认使用」；他随后纠正就算用错
       if (role === 'assistant') {
+        // 只调工具的空文本步不算回复：别在这时误消费 pending，等最终回答再判。
+        if (!String(text || '').trim()) return
         // 窄定义：只有本轮召回命中的标题，写进回复才算「确认使用」
-        let pend = null
-        try { pend = JSON.parse(readFileSync(join(root, 'state', 'last-recall.json'), 'utf8')) } catch { pend = null }
+        const pend = readLastRecall(root, sid)
         const freshEnough = pend && Date.now() - Number(pend.at) < 2 * 3600 * 1000
         const items = freshEnough ? (pend.items || []) : []
         log({ why: 'recall-state', n: items.length, chars: text.length, build: BUILD })
         if (items.length) {
-          let recent = []
-          try { recent = readFileSync(join(root, 'state', 'usages.jsonl'), 'utf8').trim().split('\n').filter(Boolean).slice(-50).map((l) => JSON.parse(l)) } catch { recent = [] }
-          const fresh = (id) => !recent.some((u) => u.id === id && u.kind === 'confirmed' && Date.now() - Date.parse(u.at) < 600000)
-          const hit = items.filter((x) => x.title && String(x.title).length >= 6 && text.includes(String(x.title).slice(0, 12)) && fresh(x.id))
-          if (hit.length) {
-            try { recordUse(root, hit.map((x) => x.id), { kind: 'confirmed' }); log({ why: 'used', ids: hit.length, how: 'recall-set', build: BUILD }) } catch { /* 忽略 */ }
-            try { rmSync(join(root, 'state', 'last-recall.json'), { force: true }) } catch { /* 忽略 */ } // 只有真命中才消费，避免工具轮把它删掉
-          }
+          // 判「用上没」：照 MemUse 的四档（acted-on / referenced / none），LLM judge 判，不是字符串匹配。
+          // 原来「回复里出现标题前 12 字」只等于最弱的 referenced，且漏掉大量真用上的（实测 2.2% 是低估）。
+          void (async () => {
+            try {
+              const rows = await judgeUse(items, text, { ask: llm.ask })
+              if (rows.length) {
+                recordInfluence(root, rows)
+                const acted = rows.filter((x) => x.influence === 'acted-on').length
+                log({ why: 'use-judge', n: rows.length, actedOn: acted, build: BUILD })
+              }
+              try { clearLastRecall(root, sid) } catch { /* 忽略 */ }
+            } catch (err) { log({ why: 'use-judge-err', err: String(err && err.message || err) }) }
+          })()
         }
       }
       if (role === 'user') {
-        // 只清上一轮的残留：太新的保留（召回后紧跟回复的窗口）
+        // 把「当前这句话」留给卡：卡渲染时拿不到本轮消息，但这里看得到
         try {
-          const p2 = join(root, 'state', 'last-recall.json')
-          const j = JSON.parse(readFileSync(p2, 'utf8'))
-          if (Date.now() - Number(j.at) > 60000) rmSync(p2, { force: true })
-        } catch { /* 忽略 */ }
+          mkdirSync(join(root, 'state'), { recursive: true })
+          writeFileSync(join(root, 'state', 'last-user.json'), JSON.stringify({ text, session: sid, at: Date.now() }), 'utf8')
+        } catch (err) { log({ why: 'last-user', err: String(err && err.message || err) }) }
+        // 语义预热：渲染是同步的，趁这里把这句话的向量先算出来，卡里只做余弦
+        void (async () => {
+          try {
+            const { embed } = await import('./src/embed.mjs')
+            const v = (await embed([text], { query: true }))[0]
+            if (Array.isArray(v) && v.length) writeFileSync(join(root, 'state', 'last-user-vec.json'), JSON.stringify({ at: Date.now(), session: sid, v }), 'utf8')
+          } catch (err) { log({ why: 'prewarm-vec', err: String(err && err.message || err) }) }
+        })()
+        // 只清本会话上一轮的残留：太新的保留（召回后紧跟回复的窗口），别清别的窗口
+        try { clearStaleRecall(root, sid, 60000) } catch { /* 忽略 */ }
       }
       if (role === 'user' && CORRECT_WORDS.test(text)) {
         // usages.jsonl 第一次用到时还不存在，读它会 ENOENT —— 以前没包 try，
@@ -172,14 +208,14 @@ export function apply(ctx, config = {}) {
       // 成功轨迹：这一轮工具够多够杂，当场提示「这套可以立技能」
       if (role === 'assistant' && st.tools.length >= 6 && new Set(st.tools).size >= 3) {
         try {
-          const tr = addTrajectoryCandidate(root, { tools: st.tools, text: e.text, day: String(e.ts).slice(0, 10) })
+          const tr = addTrajectoryCandidate(root, { tools: st.tools, text: e.text, day: dayOf(e.ts) })
           if (tr.ok) log({ why: 'flow-trajectory', id: tr.id, steps: st.tools.length, kinds: new Set(st.tools).size })
         } catch (err) { log({ why: 'flow-trajectory-err', err: String(err && err.message || err) }) }
       }
       // 技能触发：这句话像不像用得上哪条技能（异步，不挡落盘）
       if (role === 'user') void hintSkills(root, text).catch(() => {})
       indexCache = null
-      scheduleIdleConsolidate()
+      scheduleIdleEpisodes()
       schedulePush()
       // journal：按旧格式写流水（默认写自己的目录，接管时才指向旧库）
       if (config.journal !== false) {
@@ -209,21 +245,36 @@ export function apply(ctx, config = {}) {
     } catch (err) { log({ why: 'event', err: String(err && err.message || err) }) }
   }
 
-  const runConsolidate = () => {
+  // 段记忆只由情节层写（旧 consolidate 的定时/闲置写入已停）。
+  // 只写已闭合段；今天和昨天都扫，跨零点时最后一段也能在 20 分钟闭合后补上。
+  let episodeBuilding = false
+  const runEpisodeBuild = async (why = 'manual') => {
+    if (episodeBuilding) return { busy: true, created: 0, updated: 0, skipped: 0, open: 0, failed: 0 }
+    episodeBuilding = true
     try {
-      const r = consolidate(store)
-      // 无论有没有新段都记一行：不然看不出巩固到底跑没跑
-      const pend = store.readPending ? store.readPending().length : 0
-      log({ why: 'consolidate', created: r.created, skipped: r.skipped, pending: pend })
-      // 流程候选只从「成功轨迹」来（当场判），这里不再扫历史结论——扫过，全是误报
-      // 同步是巩固的下游：看的是「有没有没传的内容」，不是「有没有新段」
-      if (pend > 0) {
-        warmIndex('after-consolidate')
-        ;(async () => { try { await doPush('after-consolidate') } catch (err) { log({ why: 'push-err', err: String(err && err.message || err) }) } })()
+      const now = Date.now()
+      const today = dayOf(new Date(now))
+      const yday = dayOf(new Date(now - 86400000))
+      const sum = { created: 0, updated: 0, skipped: 0, open: 0, failed: 0 }
+      for (const day of [yday, today]) {
+        const r = await buildDayEpisodes({ dataRoot: root, ask: llm.ask, day, log: epLog, now })
+        sum.created += r.created || 0
+        sum.updated += r.updated || 0
+        sum.skipped += r.skipped || 0
+        sum.open += r.open || 0
+        sum.failed += r.failed || 0
+        if (r.error) sum.error = r.error
       }
-      return r
-    } catch (err) { log({ why: 'consolidate', err: String(err && err.message || err) }); return null }
+      if (sum.created || sum.updated) indexCache = null
+      log({ why: 'episode-build', trigger: why, ...sum })
+      return sum
+    } catch (err) {
+      log({ why: 'episode-build-err', trigger: why, err: String(err && err.message || err) })
+      return { created: 0, updated: 0, skipped: 0, open: 0, failed: 0, error: String(err && err.message || err) }
+    } finally { episodeBuilding = false }
   }
+  // 兼容旧返回值/外部手动调用：名字还在，但走的是情节层的唯一写入。
+  const runConsolidate = () => runEpisodeBuild('legacy-name')
 
   // 索引预热：启动与每次巩固后建一次，查询直接用；有新写入就作废
   let indexCache = null
@@ -293,13 +344,17 @@ export function apply(ctx, config = {}) {
           return TEXT(lines.join('\n'))
         },
       },
-      async execute(args) {
+      async execute(args, toolCtx) {
         try {
           const idx = getIndex()
           const cue = String(args?.cue || '').trim()
+          let sid = String((toolCtx && toolCtx.agent && toolCtx.agent.id) || '').slice(0, 40)
+          if (!sid) {
+            try { const lu = JSON.parse(readFileSync(join(root, 'state', 'last-user.json'), 'utf8')); sid = String(lu.session || '').slice(0, 40) } catch { /* 忽略 */ }
+          }
           if (!cue) {
             const items = loadItems(root).sort((a, b) => String(b.from).localeCompare(String(a.from))).slice(0, Math.min(10, Number(args?.limit) || 4))
-            return { ok: true, results: items.map((it) => ({ id: it.id, when: String(it.from).slice(0, 16), title: it.title, why: ['最近'] })), need: [] }
+            return { ok: true, results: items.map((it) => ({ id: it.id, when: whenLabel(it.from), title: it.title, why: ['最近'] })), need: [] }
           }
           let vranks = null
           if (vectorCache) {
@@ -308,11 +363,17 @@ export function apply(ctx, config = {}) {
           const r = query(idx, cue, { limit: Math.min(10, Number(args?.limit) || 4), vectorRanks: vranks, landmarks: landmarkCache })
           log({ why: 'recall', cue: cue.slice(0, 30), hits: r.results.length, total: r.total, vector: !!vranks, need: r.need.length })
           try {
-            writeFileSync(join(root, 'state', 'last-recall.json'), JSON.stringify({ at: Date.now(), items: r.results.map((x) => ({ id: x.id, title: x.title })) }), 'utf8')
+            writeLastRecall(root, sid, { at: Date.now(), items: r.results.map((x, i) => ({ id: x.id, title: x.title })) })
+          } catch { /* 忽略 */ }
+          // 提取事件：召回命中即记一条（不看我写没写标题）。ACT-R 那类强度模型只吃时间戳。
+          try {
+            const at = new Date().toISOString()
+            const lines = r.results.map((x) => JSON.stringify({ id: x.id, at, how: 'recall', cue: String(cue || '').slice(0, 40) }) + '\n').join('')
+            if (lines) appendFileSync(join(root, 'state', 'retrievals.jsonl'), lines, 'utf8')
           } catch { /* 忽略 */ }
           return {
             ok: true,
-            results: r.results.map((x) => ({ id: x.id, when: String(x.from).slice(0, 16), title: x.title, why: x.why, score: +x.final.toFixed(2) })),
+            results: r.results.map((x) => ({ id: x.id, when: whenLabel(x.from), title: x.title, why: x.why, score: +x.final.toFixed(2) })),
             need: r.need,
           }
         } catch (err) { log({ why: 'recall', err: String(err && err.message || err) }); return { ok: false, reason: String(err && err.message || err) } }
@@ -327,7 +388,7 @@ export function apply(ctx, config = {}) {
         schema: { type: 'object', additionalProperties: true },
         render(_a, v) {
           if (!v || v.ok === false) return TEXT(`打不开：${(v && v.reason) || '未知'}`)
-          return TEXT([v.title, `${v.from} → ${v.to}`, '', v.text].filter(Boolean).join('\n'))
+          return TEXT([v.title, `${whenLabel(v.from)} → ${whenLabel(v.to)}`, '', v.text].filter(Boolean).join('\n'))
         },
       },
       async execute(args) {
@@ -397,6 +458,12 @@ export function apply(ctx, config = {}) {
     log({ why: 'sync-conf', kind: SYNC.kind, bucket: COS.bucket || '(none)', region: COS.region, prefix: COS.prefix, mirror: SYNC.mirror || '(none)', folder: SYNC.folder || '(none)' })
 
     const doPull = async (why) => {
+      if (device && device !== 'pending') {
+        try {
+          const expired = expireOpen(root, OPEN_TTL_HOURS, device)
+          if (expired) { log({ why: 'open-expire', count: expired, trigger: why }); schedulePush() }
+        } catch (err) { log({ why: 'open-expire-err', err: String(err && err.message || err) }) }
+      }
       const backends = []
       const c = await cloudOf()
       if (c) backends.push({ name: 'cos', cloud: c })
@@ -410,7 +477,7 @@ export function apply(ctx, config = {}) {
         try {
           const r = await pull(cloud, store, { device, mainFile: MAIN, mainKey: MAIN_KEY, mainAbsolute: TAKEOVER, log })
           // 锚点拉取也要过墓碑，否则已删的会被拉回来（演练实测）
-          const a = await pullAnchors(cloud, ANCHORS, { tombstones: tombs })
+          const a = await pullAnchors(cloud, ANCHORS, { tombstones: [...tombs, ...((r && r.tombstoneList) || [])] })
           const sk = await pullSkills(cloud, root, { conflictDir: join(root, 'conflicts'), log })
           sum.skillsAdded = (sum.skillsAdded || 0) + (sk.added || 0)
           sum.skillConflicts = (sum.skillConflicts || 0) + (sk.conflicts || 0)
@@ -423,6 +490,13 @@ export function apply(ctx, config = {}) {
         } catch (err) { log({ why: 'auto-pull-err', backend: name, err: String(err && err.message || err) }) }
       }
       lastPullLabel = `${String(new Date().getHours()).padStart(2, '0')}:${String(new Date().getMinutes()).padStart(2, '0')} 拉 ${sum.eventsAdded}`
+      // 拉完之后：别的设备的事件到了，看有没有还没成段的，补上
+      try {
+        const rs = await backfillEpisodes({ dataRoot: root, ask: llm.ask, days: 1, log: epLog })
+        const created = rs.reduce((a, x) => a + (x.created || 0), 0)
+        const updated = rs.reduce((a, x) => a + (x.updated || 0), 0)
+        if (created || updated) { indexCache = null; log({ why: 'episode-backfill', trigger: why, created, updated }) }
+      } catch (err) { log({ why: 'episode-backfill-err', err: String(err && err.message || err) }) }
       writeLastSync()
       folderExport()
       return { ok: true, ...sum }
@@ -451,6 +525,13 @@ export function apply(ctx, config = {}) {
     }
 
     doPush = async (why, opts = {}) => {
+      // 压段要在 push 之前：段跟着事件一起上传，别的设备拉下来就都有
+      if (!opts.skipEpisode) {
+        try {
+          const r = await runEpisodeBuild(`push:${why}`)
+          if (r.created || r.updated) log({ why: 'episode-built', trigger: why, ...r })
+        } catch (err) { log({ why: 'episode-err', trigger: why, err: String(err && err.message || err) }) }
+      }
       const backends = []
       const c = await cloudOf()
       if (c) backends.push({ name: 'cos', cloud: c })
@@ -464,7 +545,7 @@ export function apply(ctx, config = {}) {
           for (const line of (r.conflictDetails || [])) {
             try { recordConflict(root, { kind: 'main', local: line, remote: '云端这一行缺失（可能被别的写入者覆盖）' }) } catch { /* 忽略 */ }
           }
-          const a = await pushAnchors(cloud, ANCHORS)
+          const a = await pushAnchors(cloud, ANCHORS, { tombstones: readTombstones(root) })
           const sk = await pushSkills(cloud, root, { extraDirs: [dirname(root), fileURLToPath(new URL('.', import.meta.url))], log })
           sum.skillsUploaded = (sum.skillsUploaded || 0) + (sk.uploaded || 0)
           sum.uploaded += r.uploaded || 0
@@ -483,14 +564,14 @@ export function apply(ctx, config = {}) {
     }
 
   // 延迟推送：攒 90 秒，把这段时间的写入一次性传上去
-  // 闲置触发：最后一次写入后安静一段时间就巩固（与 3 分钟定时互补）
+  // 闲置触发：最后一次写入后安静 5 分钟，把已闭合的段补进情节层
   let idleTimer = null
-  scheduleIdleConsolidate = () => {
+  scheduleIdleEpisodes = () => {
     if (idleTimer) clearTimeout(idleTimer)
     const ms = Number(config.idleMs) || 5 * 60 * 1000
     idleTimer = setTimeout(() => {
       idleTimer = null
-      try { runConsolidate() } catch { /* 下轮再来 */ }
+      void runEpisodeBuild('idle').then((r) => { if (r && (r.created || r.updated)) schedulePush() }).catch(() => {})
     }, ms)
     idleTimer.unref?.()
   }
@@ -575,6 +656,7 @@ export function apply(ctx, config = {}) {
             const cands = planSink(items, lastUsedMap(root))
             const g = coolingGate(root, cands)
             const a = applySink(root, g.ready.map((x) => x.id), { items })
+            if (a.sunk) { indexCache = null; warmIndex('after-sink'); schedulePush() }
             log({ why: 'sink', candidates: cands.length, ready: g.ready.length, listed: g.listed.length, sunk: a.sunk })
             return { ok: true, action, note: `候选 ${cands.length}，冷静中 ${g.listed.length}，本次沉 ${a.sunk} 条` }
           }
@@ -608,7 +690,7 @@ export function apply(ctx, config = {}) {
           .map(({ f, m }) => {
             let title = ''
             try { title = (readFileSync(join(ANCHORS, f), 'utf8').split('\n').find((l) => l.startsWith('# ')) || '').slice(2).trim() } catch { /* 忽略 */ }
-            return { title: title || f, when: new Date(m).toISOString() }
+            return { title: title || f, when: ymdhm(m) }
           })
       } catch { return [] }
     }
@@ -697,7 +779,7 @@ export function apply(ctx, config = {}) {
           cue: { type: 'string', description: '逗号分隔的联想线索' },
           scene: { type: 'string', description: '当时在做什么' },
           supersedes: { type: 'string', description: '被这条修正的旧锚点标题' },
-          rule: { type: 'boolean', description: '写成主档「规则」区（陈述类：下次照做的规矩），不进更新记录' },
+          rule: { type: 'boolean', description: '写成规则（陈述类：下次照做的规矩）：主档「规则」区留档，同时进常驻规则（每轮进卡）；不进更新记录' },
         },
         required: ['title', 'body'],
       },
@@ -705,7 +787,14 @@ export function apply(ctx, config = {}) {
         schema: { type: 'object', additionalProperties: true },
         render(_a, v) {
           if (!v || v.ok === false) return TEXT(`没存上：${(v && v.reason) || '未知原因'}`)
-          return TEXT(`已存：${v.file}｜主档行 ${v.id}${v.duplicated ? '（已存在，未重复写）' : ''}`)
+          let out = `已存：${v.file}｜主档行 ${v.id}${v.duplicated ? '（已存在，未重复写）' : ''}`
+          if (v.resident) {
+            const rr = v.resident
+            if (!rr.ok) out += `｜常驻没进去：${rr.reason}`
+            else if (rr.added) out += `｜常驻 ${rr.id}（${rr.count} 条，${rr.chars}/${rr.maxChars} 字）`
+            else out += '｜常驻已有同文，未重复'
+          }
+          return TEXT(out)
         },
       },
       async execute(args, toolCtx) {
@@ -785,6 +874,7 @@ export function apply(ctx, config = {}) {
             title: { type: 'string' }, body: { type: 'string' },
             topic: { type: 'string' }, kind: { type: 'string', enum: ['道理', '事', '阶段'] },
             cue: { type: 'string' }, scene: { type: 'string' }, supersedes: { type: 'string' },
+            rule: { type: 'boolean', description: '写成规则：主档「规则」区留档，同时进常驻规则（每轮进卡）' },
           },
           required: ['title', 'body'],
         },
@@ -817,7 +907,8 @@ export function apply(ctx, config = {}) {
         },
         async execute(args) {
           const all = dedupeAnchors(ANCHORS)
-          const live = all.filter((x) => !x.duplicate)
+          const dead = readTombstoneIds(root)
+          const live = all.filter((x) => !x.duplicate && !dead.has(String(x.file)))
           const limit = Math.min(50, Number(args?.limit) || 10)
           return {
             ok: true,
@@ -856,6 +947,16 @@ export function apply(ctx, config = {}) {
           mkdirSync(join(root, 'state'), { recursive: true })
           appendFileSync(join(root, 'state', 'tombstones.jsonl'), JSON.stringify({ id, why, at: new Date().toISOString() }) + '\n')
           log({ why: 'forget', id, kind: why })
+          // 本机立刻生效：主档行和锚点文件不等下次 pull；条目靠 loadItems 过滤墓碑。
+          try {
+            if (existsSync(MAIN)) {
+              const before = readFileSync(MAIN, 'utf8')
+              const after = applyTombstones(before, [], [{ id }]).doc
+              if (after !== before) { writeFileSync(MAIN, after, 'utf8'); loadArchive() }
+            }
+            if (id.endsWith('.md')) { const af = join(ANCHORS, id); if (existsSync(af)) rmSync(af, { force: true }) }
+          } catch { /* 本机清理失败还有同步兜底 */ }
+          indexCache = null; warmIndex('after-forget'); schedulePush()
           return { ok: true, id, why }
         } catch (err) { return { ok: false, reason: String(err && err.message || err) } }
       },
@@ -1108,7 +1209,7 @@ export function apply(ctx, config = {}) {
 
     safeReg({
       name: 'mem_state',
-      description: '当场记下正在做的事与悬着的事；卡片的情境与未闭合读它。完成即关，不靠事后推断。',
+      description: '当场记下正在做的事与悬着的事；卡片的情境与未闭合读它。完成即关；悬着的事超过 24 小时自动过期，不靠事后推断。',
       parameters: {
         type: 'object',
         properties: {
@@ -1132,7 +1233,13 @@ export function apply(ctx, config = {}) {
           let closed = 0
           if (args?.doing !== undefined) setDoing(root, String(args.doing || ''), device, sid)
           if (args?.open) addOpen(root, String(args.open), device, sid)
-          if (args?.close) closed = closeOpen(root, String(args.close))
+          if (args?.close) closed = closeOpen(root, String(args.close), device)
+          migrateClosed(root, device)
+          pruneClosed(root)
+          if (device && device !== 'pending') {
+            const expired = expireOpen(root, OPEN_TTL_HOURS, device)
+            if (expired) log({ why: 'open-expire', count: expired, trigger: 'state' })
+          }
           log({ why: 'state', closed })
           // 效果优先：状态一改就推，换设备马上能看到（只传这一个几 KB 的小文件）
           try {
@@ -1144,6 +1251,53 @@ export function apply(ctx, config = {}) {
             }
           } catch { /* 推不上不挡本地 */ }
           return { ok: true, closed, now: readNow(root) }
+        } catch (err) { return { ok: false, reason: String(err && err.message || err) } }
+      },
+    })
+
+    // 蒸馏：把够条件的同族记忆抽象成一条结论，只写成 draft 等人点头
+    safeReg({
+      name: 'mem_distill',
+      description: '蒸馏：按实体把高分记忆累积到阈值；大组按会话/日期拆子组后归纳成结论，写成草案等人点头；能改写成规则的附规则草案，仍只进 pending。run 跑一轮，list 看草案。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['run', 'list'], description: 'run 跑一轮，list 看已有草案' },
+          minScore: { type: 'number', description: '只用多少分以上的记忆（默认 8）' },
+          threshold: { type: 'number', description: '同一实体累积到多少分触发（默认 15）' },
+          max: { type: 'number', description: '这一轮最多合成几条（默认 5）' },
+        },
+        required: ['action'],
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render(_a, v) {
+          if (!v || v.ok === false) return TEXT(`没成：${(v && (v.reason || v.error)) || '未知原因'}`)
+          const labelOf = (d) => d.label || d.entity
+          const ruleOf = (d) => d.ruleDraft && d.ruleDraft.text ? `｜规则草案：${d.ruleDraft.text}` : ''
+          if (v.drafts && !v.created) {
+            if (!v.drafts.length) return TEXT('还没有草案')
+            return TEXT(v.drafts.map((d) => `· ${labelOf(d)}｜${d.conclusion}${ruleOf(d)}（${(d.sources || []).length} 条来源）`).join('\n'))
+          }
+          const head = `跑完：高分 ${v.high}/${v.total} 条，够条件实体 ${v.due} 个，新草案 ${v.created.length} 条，跳过 ${v.skipped}${v.error ? `\n注意：${v.error}` : ''}`
+          if (!v.created.length) return TEXT(head)
+          return TEXT(head + '\n' + v.created.map((d) => `· ${labelOf(d)}｜${d.conclusion}${ruleOf(d)}`).join('\n'))
+        },
+      },
+      async execute(args) {
+        try {
+          if (String(args?.action) === 'list') return { ok: true, drafts: listDrafts(root) }
+          const r = await runDistill(root, {
+            ask: llm.ask,
+            minScore: Number(args?.minScore) || 8,
+            threshold: Number(args?.threshold) || 15,
+            maxSyntheses: Number(args?.max) || 5,
+            log: (s) => log({ why: 'distill', msg: String(s).slice(0, 80) }),
+          })
+          if (r.error && !r.created.length) return { ok: false, reason: r.error, ...r }
+          if (r.created.length) schedulePush()
+          log({ why: 'distill-done', due: r.due, created: r.created.length, skipped: r.skipped })
+          return { ok: true, ...r }
         } catch (err) { return { ok: false, reason: String(err && err.message || err) } }
       },
     })
@@ -1163,6 +1317,7 @@ export function apply(ctx, config = {}) {
             `缺线索 ${v.missing} 处`,
             `待沉候选 ${v.pendingSink} 条（冷静中 ${v.cooling}）`,
             `云端 ${v.cloud || '未检查'}`,
+            `模型 ${v.model || '未检查'}`,
           ].join('\n'))
         },
       },
@@ -1192,7 +1347,12 @@ export function apply(ctx, config = {}) {
             }
             cloud = parts.join('；')
           } catch { cloud = '检查失败' }
-          return { ok: true, events: st.events, bad: st.bad, items: items.length, high: items.filter((x) => x.salience === 'high').length, missing, pendingSink, cooling, cloud }
+          let model = '未检查'
+          try {
+            const m = await llm.describe()
+            model = m.ok ? `${m.provider}/${m.model}` : `不可用（${m.code}: ${m.reason}）`
+          } catch (err) { model = `检查失败（${String(err && err.message || err)}）` }
+          return { ok: true, events: st.events, bad: st.bad, items: items.length, high: items.filter((x) => x.salience === 'high').length, missing, pendingSink, cooling, cloud, model }
         } catch (err) { return { ok: false, reason: String(err && err.message || err) } }
       },
     })
@@ -1242,7 +1402,7 @@ export function apply(ctx, config = {}) {
     }
 
     const offEvent = ctx.on('session/event', onEvent)
-    const t = setInterval(runConsolidate, 3 * 60 * 1000)
+    const t = setInterval(() => { void runEpisodeBuild('timer') }, 3 * 60 * 1000)
     t.unref?.()
     // 热重载清理：不清理会堆出多个实例，各自持有监听与定时器（实测过）
     let disposed = false
@@ -1271,12 +1431,40 @@ export function apply(ctx, config = {}) {
           }
         }
         adoptLegacyMain()
-        if (device === 'pending') {
-          const d = await ensureDevice(root, await cloudOf().catch(() => null))
-          device = d.code
-          log({ why: 'device-assigned', code: d.code, source: d.source })
-        }
+        try {
+          const claimCloud = (await cloudOf().catch(() => null)) || mirrorCloud()
+          const d = await ensureDevice(root, claimCloud, { configured: config.device || '' })
+          if (d && d.code) {
+            if (device === 'pending' || d.code !== device || d.rotatedFrom) {
+              log({ why: 'device-assigned', code: d.code, source: d.source, ...(d.rotatedFrom ? { rotatedFrom: d.rotatedFrom } : {}) })
+            }
+            device = d.code
+          }
+        } catch (err) { log({ why: 'device-claim-err', err: String(err && err.message || err) }) }
         await doPull('startup')
+        // 启动补跑：最近 3 天有没有缺段（关机期间的空档在这一步补）
+        void (async () => {
+          try {
+            const rs = await backfillEpisodes({ dataRoot: root, ask: llm.ask, days: 3, log: epLog })
+            const created = rs.reduce((a, x) => a + (x.created || 0), 0)
+            const updated = rs.reduce((a, x) => a + (x.updated || 0), 0)
+            if (created || updated) { indexCache = null; log({ why: 'episode-startup', created, updated }) }
+          } catch (err) { log({ why: 'episode-startup-err', err: String(err && err.message || err) }) }
+        })()
+        // 蒸馏：启动时给新条目补打分、够条件的合成草案（只写 draft，等人点头）
+        void (async () => {
+          try {
+            const items = loadItems(root).filter((x) => x.tier !== 'episode' && x.title)
+            const todo = items.filter((x) => !Number(x.memWeight)).slice(0, 60) // 封顶，别让启动拖太久
+            if (todo.length) {
+              const s = await scoreItems(root, todo, { ask: llm.ask, log: () => {} })
+              log({ why: 'distill-score-startup', ...s })
+            }
+            const r = await runDistill(root, { ask: llm.ask, maxSyntheses: 2, log: () => {} })
+            if (r.created.length) { indexCache = null; schedulePush(); log({ why: 'distill-startup', due: r.due, created: r.created.length }) }
+            if (r.error) log({ why: 'distill-startup-err', due: r.due, err: r.error })
+          } catch (err) { log({ why: 'distill-startup-err', err: String(err && err.message || err) }) }
+        })()
         if (disposed) return
         loadArchive(); warmIndex('startup'); await doPush('startup'); pushStatus()
         // 技能向量：启动时补一遍，之后每轮触发直接用
@@ -1291,5 +1479,5 @@ export function apply(ctx, config = {}) {
     const st2 = setInterval(async () => { try { await doPull('interval'); loadArchive() } catch { /* 下轮再试 */ } }, 10 * 60 * 1000)
     st2.unref?.()
   } catch (err) { log({ why: 'apply', err: String(err && err.message || err) }) }
-  return { root, runConsolidate, doPush: (why) => doPush(why || 'manual') }
+  return { root, runConsolidate, runEpisodeBuild, doPush: (why) => doPush(why || 'manual') }
 }

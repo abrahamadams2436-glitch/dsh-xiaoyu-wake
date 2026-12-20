@@ -2,7 +2,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { hashOf } from './store.mjs'
-import { stampOf } from './time.mjs'
+import { stampOf, localIso } from './time.mjs'
 
 
 export function saveAnchor(dir, { title, body, topic = '事件', kind = '事', cue = '', scene = '', tags = '', device = '', supersedes = '', session = '' }) {
@@ -16,7 +16,7 @@ export function saveAnchor(dir, { title, body, topic = '事件', kind = '事', c
   const file = join(dir, name)
   if (existsSync(file)) return { ok: true, file, title: t, duplicated: true }
   const meta = [
-    `> 记录于 ${now.toISOString()}`,
+    `> 记录于 ${localIso(now)}`,
     `> 主题：${topic}`,
     `> 类别：${kind}`,
     '> 引用：[#空白]',

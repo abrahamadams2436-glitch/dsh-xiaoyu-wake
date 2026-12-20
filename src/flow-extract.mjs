@@ -2,6 +2,7 @@
 // 判定：≥3 类信号（动作序列/条件/判定/习惯/边界）；同一指纹跨 ≥2 天重复才进候选。
 import { createHash } from 'node:crypto'
 import { readSkillState, writeSkillState } from './skill-store.mjs'
+import { dayOf } from './time.mjs'
 
 const SEQ = /(先[\s\S]{0,40}(再|然后|接着|最后))|(第一步)|(步骤\s*[：:1-9])/
 const COND = /(如果[\s\S]{0,40}就)|(遇到[\s\S]{0,20}(时|就))|(一旦)/
@@ -47,7 +48,7 @@ export function extractFlows(root, items, { limit = 8 } = {}) {
     const text = `${it.title || ''}\n${it.text || it.gist || ''}`
     if (flowScore(text) < 4) continue
     const sig = signatureOf(text)
-    const day = String(it.to || it.from || '').slice(0, 10) || new Date().toISOString().slice(0, 10)
+    const day = dayOf(it.to || it.from || new Date())
     const c = bySig.get(sig)
     if (!c) {
       if (limit > 0 && added >= limit) continue
@@ -95,7 +96,7 @@ export function addTrajectoryCandidate(root, { tools = [], text = '', day = '' }
   const sig = `traj-${createHash('sha256').update(list.slice().sort().join('>')).digest('hex').slice(0, 10)}`
   const state = readSkillState(root)
   const cands = state.candidates || []
-  const today = day || new Date().toISOString().slice(0, 10)
+  const today = day || dayOf(new Date())
   // 先找完全同签名；没有就找工具集合像的（Jaccard ≥0.7）并进去，不让同一件事切成几条
   let c = cands.find((x) => x.signature === sig)
   if (!c) {

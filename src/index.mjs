@@ -2,7 +2,7 @@
 // 打分照 MiniSearch 的 BM25+：idf = ln(1+(N-df+0.5)/(df+0.5))，TF 饱和 + 长度归一（k=1.2,b=0.7,δ=0.5）。
 // 时间三道：精确日硬过滤（唯一），相对区间软窗（只加成），事件锚点留待后续。
 // 排序：相关度 + ACT-R base-level（近+频合成一项，B=ln Σ t^-0.5）+ 锚点加成，先等权。
-import { DIMENSIONS, cuesOf, terms } from './schema.mjs'
+import { DIMENSIONS, cuesOf, terms, entitiesIn } from './schema.mjs'
 import { dayOf } from './time.mjs'
 import { resolveLandmarkWindow } from './landmark.mjs'
 import { loadItems } from './consolidate.mjs'
@@ -18,7 +18,7 @@ export function rankRRF(lists, K = 60, weights = null) {
   })
   return [...score.entries()].sort((a, b) => b[1] - a[1])
 }
-const K = (dim, t) => `${dim}\u0000${t}`
+export const K = (dim, t) => `${dim}\u0000${t}`
 
 export function buildIndex(items) {
   const postings = new Map()
@@ -46,10 +46,10 @@ export function buildIndex(items) {
   return idx
 }
 
-const bm25 = (tf, df, N, len, avg) => {
+const bm25 = (tf, df, N, len, avg, P = BM25) => {
   const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5))
-  const norm = 1 - BM25.b + BM25.b * (len / (avg || 1))
-  return idf * (BM25.d + (tf * (BM25.k + 1)) / (tf + BM25.k * norm))
+  const norm = 1 - P.b + P.b * (len / (avg || 1))
+  return idf * (P.d + (tf * (P.k + 1)) / (tf + P.k * norm))
 }
 
 // 精确日：唯一允许硬过滤的时间线索
@@ -83,8 +83,29 @@ export function baseLevel(times, now = Date.now()) {
   return Math.log(Math.max(1e-9, sum))
 }
 
-export function query(idx, q, { now = new Date(), limit = 4, hits = null, context = null, vectorRanks = null, landmarks = null, vectorWeight = 1, vectorBoost = 0.25, landmarkWeight = 0.15, semanticAlpha = 0.3 } = {}) {
+export function query(idx, q, { now = new Date(), limit = 4, hits = null, context = null, vectorRanks = null, landmarks = null, vectorWeight = 1, vectorBoost = 0.25, landmarkWeight = 0.15, recencyWeight = 1, maxDf = 1, semanticAlpha = 0.3, bm25Params = BM25, weakMode = 'ratio', skipSelf = false } = {}) {
+  // 自指过滤：用户原话会被存成条目，检索时必然撞上自己（吃掉第一名）。
+  // 只看标题、只在这一开关打开时生效，默认关闭不影响现有行为。
+  const jacOf = (a, b) => {
+    const bg = (s) => {
+      const t = String(s || '').replace(/[\s\p{P}]/gu, '')
+      const o = new Set()
+      for (let i = 0; i + 1 < t.length; i += 1) o.add(t.slice(i, i + 2))
+      return o
+    }
+    const A = bg(a)
+    const B = bg(b)
+    if (!A.size || !B.size) return 0
+    let n = 0
+    for (const x of A) if (B.has(x)) n += 1
+    return n / (A.size + B.size - n)
+  }
+  // 纯数字词不算检索词（数字太泛，实测放进来只增噪）
   const qt = [...new Set(terms(q).filter((t) => !/^\d+$/.test(t)))]
+  // 问句里的结构化实体（版本号/路径/时间戳/编号）：命中它们说明问的就是这一条
+  // 只认强标识类：时间/日期/路径/URL 在上下文里到处都是，加权只会把 gold 挤掉（实测 44→42）
+  const STRONG_ENT = /^(?:\d+\.\d+\.\d+|bv[0-9a-z]{10}|[a-z]{2,4}-[0-9a-f]{6,}|[a-z]{1,6}\d{2,}[\w-]*$)/
+  const qEnts = new Set(entitiesIn(q).filter((t) => t.length >= 3 && STRONG_ENT.test(t)))
   const exact = exactDayOf(q, now)
   let soft = exact ? null : softWindowOf(q, now)
   // 事件锚点：「删图那天」这类，先按锚点定出时间窗，再当软窗用
@@ -110,10 +131,14 @@ export function query(idx, q, { now = new Date(), limit = 4, hits = null, contex
     for (const t of qt) {
       const pm = idx.postings.get(K(dim, t))
       if (!pm) continue
+      // 泛词不是没信息，只是弱：超过 maxDf 后按比例降权，不再整词丢弃。
+      // 硬丢弃会让「同一话题被反复讨论」的词（发布/验证/试试）彻底失效——话题越熟越查不到（实测 206/219）。
+      const dfRatio = pm.size / docs
+      const damp = t.length >= 2 && dfRatio > maxDf ? Math.max(0.05, maxDf / dfRatio) : 1
       const boost = DIMENSIONS[dim].weight
       for (const [id, tf] of pm) {
         const len = idx.lens.get(dim).get(id) || 0
-        hit(id, boost * bm25(tf, pm.size, docs, len, avg), DIMENSIONS[dim].label, t)
+        hit(id, boost * damp * bm25(tf, pm.size, docs, len, avg, bm25Params), DIMENSIONS[dim].label, t)
       }
     }
   }
@@ -147,6 +172,11 @@ export function query(idx, q, { now = new Date(), limit = 4, hits = null, contex
   for (const m of marks.values()) {
     const it = idx.items.get(m.id)
     if (!it) continue
+    // 自指过滤只跳「刚写进去、标题又几乎等于这句话」的条目；
+    // 旧条目和问句字面一样，恰恰说明问的就是它（autorecall 自己有同样的新鲜度判断）。
+    const selfAt = Date.parse(it.to || it.from || '')
+    const selfFresh = Number.isFinite(selfAt) && nowMs - selfAt < 120 * 60 * 1000
+    if (skipSelf && selfFresh && it.title && jacOf(q, it.title) >= 0.6) continue
     const day = String(it.from).slice(0, 10)
     if (exact && day !== exact) continue // 硬过滤：唯一
     let bonus = 0
@@ -159,13 +189,22 @@ export function query(idx, q, { now = new Date(), limit = 4, hits = null, contex
     const prior = curated ? 1.3 : rawFlow ? 0.85 : 1.0
     let relUsed = (rrfScore ? (rrfScore.get(it.id) || 0) * 1000 : m.rel) * prior
     if (semByDoc) {
-      // 凸组合：α·语义 + (1-α)·词面（两者各自 min-max 归一）
-      const lexRaw = (m.rel / lexMax) * prior
+      // 凸组合：两项必须同量纲再加权。
+      // 以前写成 semanticAlpha * sem * 100 + (1-a) * lexRaw，语义项 0–30、词面项 0–0.9，
+      // 等于完全由向量决定，词面被架空（实测 R@5 从 0.57 掉到 0.36）。
+      const lexRaw = Math.min(1, (m.rel / lexMax) * prior)
       const sem = semByDoc.get(it.id) || 0
-      relUsed = semanticAlpha * sem * 100 + (1 - semanticAlpha) * lexRaw
+      relUsed = semanticAlpha * sem + (1 - semanticAlpha) * lexRaw
+    }
+    // 实体精确命中优先：BM25 的段落长度归一 + 近因项会把长段落里的精确命中压下去
+    // （实测 "旧0.0.9" 已命中 gold 却排第 4，被 keep=3 卡掉）
+    if (qEnts.size) {
+      let eh = 0
+      for (const t of m.terms) if (qEnts.has(t)) eh += 1
+      if (eh) relUsed *= 1 + 0.9 * Math.min(eh, 2)
     }
     out.push({
-      id: it.id, relevance: relUsed, matched: m.terms.size, why: m.why, from: it.from, to: it.to,
+      id: it.id, relevance: relUsed, matched: m.terms.size, terms: [...m.terms], why: m.why, from: it.from, to: it.to,
       title: it.title, brief: it.gist, topics: it.topics, salience: it.salience,
       score: { rel: relUsed, bl, bonus }, _raw: [relUsed, bl, bonus],
     })
@@ -181,7 +220,7 @@ export function query(idx, q, { now = new Date(), limit = 4, hits = null, contex
   const nRel = range(0)
   const nBl = range(1)
   for (const x of out) {
-    x.final = nRel(x._raw[0]) + nBl(x._raw[1]) + landmarkWeight * Math.min(1, x._raw[2])
+    x.final = nRel(x._raw[0]) + recencyWeight * nBl(x._raw[1]) + landmarkWeight * Math.min(1, x._raw[2])
     delete x._raw
   }
   out.sort((a, b) => b.final - a.final || String(b.to).localeCompare(String(a.to)))
@@ -202,8 +241,11 @@ export function query(idx, q, { now = new Date(), limit = 4, hits = null, contex
   const maxSim = hasVectorHit ? Math.max(...vectorRanks.map((x) => (typeof x === 'object' ? Number(x.s) || 0 : 0))) : 0
   const qterms = new Set(qt)
   const coverage = results.length && qterms.size ? (results[0].matched || 0) / qterms.size : 0
-  // 覆盖率过低就算"把握不大"：只蹭到一两个词的不算想起（实测过会被不相关内容骗过）
-  const weak = results.length === 0 || (coverage < 0.4 && maxSim < 0.55)
+  // 覆盖率过低就算「把握不大」。但 coverage 是相对量：分词一变（2-gram → 单字+双字）
+  // 分母翻倍、分子不变，同一句话会从「够」变成「不够」。所以可以切到绝对数判据。
+  const weak = results.length === 0 || (weakMode === 'absolute'
+    ? ((results[0].matched || 0) < 2 && maxSim < 0.55)
+    : (coverage < 0.4 && maxSim < 0.55))
   const need = []
   if (usedRaw) need.push('只翻到原文，没有蒸馏过的记忆')
   if (weak) {

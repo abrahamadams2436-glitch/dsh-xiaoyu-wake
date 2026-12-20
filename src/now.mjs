@@ -1,7 +1,7 @@
 // 正在做 / 悬而未决：当场记下，完成即关，不靠事后推断。
 // v2：doing 按会话分格——同一份文件里存多扇窗，谁写谁的，不互相覆盖。
 // 老文件（v1，只有一条 doing）读出来算「无来源」那一格；盘上的旧数据不动。
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 const file = (root) => join(root, 'state', 'now.json')
@@ -64,12 +64,20 @@ export function closeOpen(root, key, device = '') {
   return before - all.open.length
 }
 
-export function expireOpen(root, days = 7) {
+/** 悬着的事超过时限自动关；和手动 close 一样写关闭档，跨设备不能再复活。 */
+export function expireOpen(root, hours = 24, device = '') {
   const all = readNowAll(root)
-  const cut = Date.now() - days * 86400000
-  all.open = all.open.filter((x) => Date.parse(x.at) > cut)
+  const cut = Date.now() - hours * 3600000
+  const gone = all.open.filter((x) => {
+    const t = Date.parse(x.at)
+    return !Number.isFinite(t) || t <= cut
+  })
+  if (!gone.length) return 0
+  const ids = new Set(gone.map((x) => String(x.id)))
+  all.open = all.open.filter((x) => !ids.has(String(x.id)))
   save(root, all)
-  return readNow(root)
+  for (const x of gone) appendClosed(root, device, x.id)
+  return gone.length
 }
 
 // ── 跨设备：自己的状态推上去，拉回来按时间合并 ──
@@ -84,6 +92,55 @@ export function readClosed(root, device) {
   try {
     return readFileSync(join(root, 'state', 'now-closed', `${device}.jsonl`), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l))
   } catch { return [] }
+}
+
+/** 所有设备（含旧版无设备名文件）的关闭 id；合并时本地已关的不能被云端旧 open 复活 */
+export function readClosedIds(root) {
+  const ids = new Set()
+  try {
+    for (const f of readdirSync(join(root, 'state', 'now-closed'))) {
+      if (!f.endsWith('.jsonl')) continue
+      for (const line of readFileSync(join(root, 'state', 'now-closed', f), 'utf8').split('\n')) {
+        if (!line.trim()) continue
+        try { const r = JSON.parse(line); if (r && r.id) ids.add(String(r.id)) } catch { /* 坏行跳过 */ }
+      }
+    }
+  } catch { /* 没有关闭记录 */ }
+  return ids
+}
+
+/** 旧版 close 没传 device，记录落在 now-closed/.jsonl；迁移到本设备的关闭档，旧文件不删 */
+export function migrateClosed(root, device) {
+  if (!device) return 0
+  const legacy = readClosed(root, '')
+  if (!legacy.length) return 0
+  const seen = new Set(readClosed(root, device).map((r) => String(r && r.id || '')).filter(Boolean))
+  const extra = []
+  for (const r of legacy) {
+    if (!r || !r.id) continue
+    const k = String(r.id)
+    if (seen.has(k)) continue
+    seen.add(k)
+    extra.push(r)
+  }
+  if (!extra.length) return 0
+  mkdirSync(join(root, 'state', 'now-closed'), { recursive: true })
+  const p = join(root, 'state', 'now-closed', `${device}.jsonl`)
+  const prev = existsSync(p) ? readFileSync(p, 'utf8') : ''
+  writeFileSync(p, prev + (prev && !prev.endsWith('\n') ? '\n' : '') + extra.map((r) => JSON.stringify({ id: String(r.id), at: r.at || new Date().toISOString() })).join('\n') + '\n', 'utf8')
+  return extra.length
+}
+
+/** 关闭记录优先：从 now.json 里剔除所有已关的旧 open（旧版曾把它们留在本地/云端） */
+export function pruneClosed(root) {
+  const closed = readClosedIds(root)
+  if (!closed.size) return 0
+  const all = readNowAll(root)
+  const before = all.open.length
+  all.open = all.open.filter((o) => !closed.has(String(o.id)))
+  if (all.open.length === before) return 0
+  save(root, all)
+  return before - all.open.length
 }
 
 export function appendClosed(root, device, id) {

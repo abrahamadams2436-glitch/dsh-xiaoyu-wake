@@ -1,4 +1,6 @@
 // 巩固（v4）：事件 → episode（一次对话片段）。可整块重算，规则改了重跑不丢原文。
+// 2026-12-20 起：本文件的 consolidate() 不再定时写入——段记忆统一由 src/episode.mjs 单写。
+// 这里保留 loadItems/切段/抽取函数的实现（历史数据兼容与蒸馏仍读取旧 observation 条目）。
 // 铁律：显著度只认事件里「他当场那条」的 meta.gate，绝不在 episode 正文上重跑关键词。
 //       上一版就是在这里把 133 条教训文本误判成"他说记住"。
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
@@ -6,6 +8,7 @@ import { join } from 'node:path'
 import { hashOf } from './store.mjs'
 import { terms } from './schema.mjs'
 import { isInjected, gateOf } from './rules.mjs'
+import { readTombstoneIds, baseNameOf } from './merge.mjs'
 
 const GAP_MS = 30 * 60 * 1000
 // 分段（segment-level）：论文实测优于单轮与整会话；这里按「话题切换 + 长度」双条件切
@@ -20,7 +23,7 @@ function bigrams(text) {
   return terms(text).filter((t) => t.length >= 2)
 }
 
-function topTerms(text, n = 6) {
+export function topTerms(text, n = 6) {
   const freq = new Map()
   for (const t of bigrams(text)) {
     if (STOP.has(t) || /^\d+$/.test(t)) continue
@@ -29,7 +32,7 @@ function topTerms(text, n = 6) {
   return [...freq.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, n).map(([term, c]) => ({ term, count: c }))
 }
 
-const entitiesOf = (text) => {
+export const entitiesOf = (text) => {
   const s = new Set()
   for (const m of String(text).matchAll(/[「“"《]([^」”"》]{1,12})[」”"》]/g)) s.add(m[1])
   for (const m of String(text).matchAll(/\b[A-Z][A-Za-z0-9_-]{1,20}\b/g)) s.add(m[0])
@@ -193,8 +196,23 @@ export function loadItems(root, { report } = {}) {
       try { out.push(JSON.parse(readFileSync(join(dir, f), 'utf8'))) } catch { bad += 1 }
     }
   }
-  if (report && typeof report === 'object') { report.bad = bad; report.total = out.length }
-  return out
+  // 墓碑是唯一删除口径：条目 id、锚点文件名、来源 file: 都要认（沉默删除不能靠删文件）
+  const dead = readTombstoneIds(root)
+  let live = out
+  if (dead.size) {
+    live = out.filter((it) => {
+      if (!it) return false
+      if (dead.has(String(it.id || ''))) return false
+      if (it.file && (dead.has(String(it.file)) || dead.has(baseNameOf(it.file)))) return false
+      for (const s of (Array.isArray(it.sources) ? it.sources : [])) {
+        const v = String(s)
+        if (dead.has(v) || dead.has(v.replace(/^file:/, '')) || dead.has(baseNameOf(v))) return false
+      }
+      return true
+    })
+  }
+  if (report && typeof report === 'object') { report.bad = bad; report.total = live.length }
+  return live
 }
 
 /** 隔离坏文件：移到 consolidated/_bad/，不再参与索引，但保留证据 */

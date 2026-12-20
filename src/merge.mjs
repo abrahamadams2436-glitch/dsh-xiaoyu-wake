@@ -6,6 +6,23 @@ import { parseIdLine } from './maindoc.mjs'
 
 const LOG = '### 更新记录'
 
+/** 读本机墓碑（主档行 id / 锚点文件名 / 条目 id 都有）。 */
+export function readTombstones(root) {
+  try {
+    return readFileSync(join(root, 'state', 'tombstones.jsonl'), 'utf8')
+      .split('\n').filter(Boolean)
+      .map((l) => { try { return JSON.parse(l) } catch { return null } })
+      .filter(Boolean)
+  } catch { return [] }
+}
+
+export function readTombstoneIds(root) {
+  return new Set(readTombstones(root).map((t) => String(t && t.id || '')).filter(Boolean))
+}
+
+/** file:xxx / 路径 → 文件名；墓碑可能写的是名字，也可能写的是全路径。 */
+export const baseNameOf = (s) => String(s || '').replace(/^file:/, '').split(/[\\/]/).pop()
+
 
 export function parseEntries(doc) {
   const lines = String(doc).split('\n')
@@ -30,6 +47,18 @@ export function parseEntries(doc) {
  * 主档并集：按行 id 合并。
  * 同 id 同内容 → 一条；同 id 不同内容（两边都改过）→ 两条都留，后者追加「（改口）」。
  */
+/** 主档里除「更新记录」之外的节；用于判断另一台是否改过身份/规则/关系等不能静默覆盖的内容。 */
+export function withoutUpdateLog(doc) {
+  const lines = String(doc || '').replace(/\r\n/g, '\n').split('\n')
+  const p = parseEntries(doc)
+  if (p.head < 0) return lines.join('\n').trim()
+  return [...lines.slice(0, p.head), ...lines.slice(p.end)].join('\n').trim()
+}
+
+export function sameNonLogSections(docA, docB) {
+  return withoutUpdateLog(docA) === withoutUpdateLog(docB)
+}
+
 export function mergeMainDoc(docA, docB, { mark = '（改口）' } = {}) {
   const a = parseEntries(docA)
   const b = parseEntries(docB)

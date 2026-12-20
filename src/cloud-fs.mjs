@@ -8,9 +8,10 @@ const etagOf = (buf) => createHash('md5').update(buf).digest('hex')
 export function fsCloud(root) {
   const p = (k) => join(root, k)
   return {
-    async put(key, buf, { ifMatch } = {}) {
+    async put(key, buf, { ifMatch, forbidOverwrite } = {}) {
       const cur = existsSync(p(key)) ? readFileSync(p(key)) : null
       const curEtag = cur ? etagOf(cur) : null
+      if (forbidOverwrite && cur) return { ok: false, status: 409 }
       if (ifMatch && curEtag && ifMatch !== curEtag) return { ok: false, status: 412 }
       mkdirSync(dirname(p(key)), { recursive: true })
       writeFileSync(p(key), buf)

@@ -1,9 +1,15 @@
 // 同步（v4）：push 只写自己的目录；pull 先删（墓碑）再并（并集）。
 // 不共享任何可写文件，所以冲突不是靠协商，是结构上没有。
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { mergeEvents, mergeMainDoc, applyTombstones } from './merge.mjs'
-import { readNow, mergeNow, readClosed, appendClosed } from './now.mjs'
+import { mergeEvents, mergeMainDoc, applyTombstones, sameNonLogSections, withoutUpdateLog } from './merge.mjs'
+import { readNow, mergeNow, readClosedIds, migrateClosed, pruneClosed } from './now.mjs'
+
+const mainBaseFile = (root) => join(root, 'state', 'main-base.txt')
+const readMainBase = (root) => { try { return readFileSync(mainBaseFile(root), 'utf8') } catch { return null } }
+const writeMainBase = (root, doc) => {
+  try { mkdirSync(join(root, 'state'), { recursive: true }); writeFileSync(mainBaseFile(root), withoutUpdateLog(doc), 'utf8') } catch { /* 基准写不上只影响下次冲突判定，不挡同步 */ }
+}
 
 export async function push(cloud, store, { device, mainFile, conflictDir = '', chunkBytes = 16 * 1024 * 1024, mainKey = 'main/MEMORY.md', mainAbsolute = false, onlyPending = true }) {
   let conflicts = 0
@@ -54,6 +60,8 @@ export async function push(cloud, store, { device, mainFile, conflictDir = '', c
   // 自己的「正在进行/悬着」推上去（按设备一份，pull 时合并）
   if (device) {
     try {
+      migrateClosed(store.root, device)
+      pruneClosed(store.root)
       const own = readNow(store.root)
       const key = `state/now/${device}.json`
       await cloud.put(key, Buffer.from(JSON.stringify(own)))
@@ -68,38 +76,65 @@ export async function push(cloud, store, { device, mainFile, conflictDir = '', c
     const headK = mainAbsolute && cloud.headAbs ? (k) => cloud.headAbs(k) : (k) => cloud.head(k)
     const putK = mainAbsolute && cloud.putAbs ? (k, b) => cloud.putAbs(k, b) : (k, b, o) => cloud.put(k, b, o)
     const r0 = await getK(mainKey)
+    // 只并「更新记录」；其他节（身份/规则/关系）若和云端不同，先别整体覆盖——
+    // 旧做法会把别台改过的规则/关系静默盖掉。
+    let mainBlocked = false
+    const base = readMainBase(store.root)
     if (r0.ok) {
-      const m = mergeMainDoc(doc, r0.body.toString('utf8'))
-      if (m.added > 0) doc = m.doc
-    }
-    // 墓碑必须在并集之后应用：先删再并，云端旧版本会把行加回来（实测过）
-    const tombFile = join(store.root, 'state', 'tombstones.jsonl')
-    if (existsSync(tombFile)) {
-      const tombs = readFileSync(tombFile, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
-      if (tombs.length) doc = applyTombstones(doc, [], tombs).doc
-    }
-    if (mainFile && doc !== readFileSync(mainFile, 'utf8')) writeFileSync(mainFile, doc, 'utf8')
-    // COS 在开版本控制的桶上不支持 If-Match / forbid-overwrite（实测 200 覆盖），
-    // 所以冲突检测只能靠“写完回读”：云端少了我们写的行，就说明被人抢先覆盖了。
-    const r = await putK(mainKey, Buffer.from(doc))
-    if (r.ok) {
-      uploaded += 1
-      try {
-        const back = await getK(mainKey)
-        if (back.ok) {
-          const cloudDoc = back.body.toString('utf8')
-          const mine = doc.split('\n').filter((l) => /^- \d{4}-\d{2}-\d{2}：/.test(l))
-          const lost = mine.filter((l) => !cloudDoc.includes(l))
-          if (lost.length) {
-            conflicts += 1
-            conflictDetails.push(...lost.slice(0, 3))
-            if (conflictDir) {
-              mkdirSync(conflictDir, { recursive: true })
-              writeFileSync(join(conflictDir, `conflict-main-${Date.now()}.md`), doc)
-            }
+      const remoteDoc = r0.body.toString('utf8')
+      if (!sameNonLogSections(doc, remoteDoc)) {
+        const localChanged = base === null ? true : withoutUpdateLog(doc) !== base
+        const remoteChanged = base === null ? true : withoutUpdateLog(remoteDoc) !== base
+        if (base !== null && !localChanged && remoteChanged) {
+          // 本机非日志节没动、云端动过 → 采用云端版本，再并更新记录
+          doc = mergeMainDoc(remoteDoc, doc).doc
+        } else if (base !== null && !remoteChanged) {
+          // 云端没动、本机动过 → 以本机为准，正常上传
+        } else {
+          mainBlocked = true
+          conflicts += 1
+          conflictDetails.push('主档非更新记录节两边都改过，本次没有覆盖云端（先手动对齐）')
+          if (conflictDir) {
+            mkdirSync(conflictDir, { recursive: true })
+            writeFileSync(join(conflictDir, `conflict-main-sections-${Date.now()}.md`), doc)
           }
         }
-      } catch { /* 回读失败不算冲突 */ }
+      } else {
+        const m = mergeMainDoc(doc, remoteDoc)
+        if (m.added > 0) doc = m.doc
+      }
+    }
+    if (!mainBlocked) {
+      // 墓碑必须在并集之后应用：先删再并，云端旧版本会把行加回来（实测过）
+      const tombFile = join(store.root, 'state', 'tombstones.jsonl')
+      if (existsSync(tombFile)) {
+        const tombs = readFileSync(tombFile, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
+        if (tombs.length) doc = applyTombstones(doc, [], tombs).doc
+      }
+      if (mainFile && doc !== readFileSync(mainFile, 'utf8')) writeFileSync(mainFile, doc, 'utf8')
+      // COS 在开版本控制的桶上不支持 If-Match / forbid-overwrite（实测 200 覆盖），
+      // 所以冲突检测只能靠“写完回读”：云端少了我们写的行，就说明被人抢先覆盖了。
+      const r = await putK(mainKey, Buffer.from(doc))
+      if (r.ok) {
+        uploaded += 1
+        writeMainBase(store.root, doc)
+        try {
+          const back = await getK(mainKey)
+          if (back.ok) {
+            const cloudDoc = back.body.toString('utf8')
+            const mine = doc.split('\n').filter((l) => /^- \d{4}-\d{2}-\d{2}：/.test(l))
+            const lost = mine.filter((l) => !cloudDoc.includes(l))
+            if (lost.length) {
+              conflicts += 1
+              conflictDetails.push(...lost.slice(0, 3))
+              if (conflictDir) {
+                mkdirSync(conflictDir, { recursive: true })
+                writeFileSync(join(conflictDir, `conflict-main-${Date.now()}.md`), doc)
+              }
+            }
+          }
+        } catch { /* 回读失败不算冲突 */ }
+      }
     }
   }
   const tomFile = join(store.root, 'state', 'tombstones.jsonl')
@@ -125,6 +160,19 @@ export async function pull(cloud, store, { device, mainFile, mainKey = 'main/MEM
     if (!k.endsWith('/tombstones.jsonl')) continue
     tombs.push(...(await readJsonl(cloud, k)))
   }
+  // 云端墓碑必须落到本机：否则本机不知道别处删过，锚点会再拉回来/条目继续被翻到。
+  try {
+    const tf = join(store.root, 'state', 'tombstones.jsonl')
+    let have = new Set()
+    try {
+      have = new Set(readFileSync(tf, 'utf8').split('\n').filter(Boolean).map((l) => { try { return String(JSON.parse(l).id || '') } catch { return '' } }).filter(Boolean))
+    } catch { /* 本机还没有墓碑文件 */ }
+    const add = tombs.filter((t) => t && t.id && !have.has(String(t.id)))
+    if (add.length) {
+      mkdirSync(join(store.root, 'state'), { recursive: true })
+      appendFileSync(tf, add.map((t) => JSON.stringify(t) + '\n').join(''), 'utf8')
+    }
+  } catch { /* 墓碑落盘失败不挡拉取 */ }
 
   // 2 再并：事件
   const remote = []
@@ -160,8 +208,9 @@ export async function pull(cloud, store, { device, mainFile, mainKey = 'main/MEM
   // 2b 状态合并：自己的 + 各设备的，按时间取最新 doing，open 取并集并去掉已关
   if (device) {
     try {
-      const closed = new Set()
-      for (const k of await cloud.list('state/now-closed/')) for (const r of await readJsonl(cloud, k)) if (r.id) closed.add(r.id)
+      // 本地旧版关闭档也参与合并；否则云端旧 open 会把刚关掉的事又带回来
+      const closed = readClosedIds(store.root)
+      for (const k of await cloud.list('state/now-closed/')) for (const r of await readJsonl(cloud, k)) if (r.id) closed.add(String(r.id))
       const remotes = []
       for (const k of await cloud.list('state/now/')) {
         if (!k.endsWith('.json')) continue
@@ -177,6 +226,7 @@ export async function pull(cloud, store, { device, mainFile, mainKey = 'main/MEM
   // 3 主档并集
   let mainAdded = 0
   let conflicts = 0
+  let mainSectionsConflict = false
   const r = await (mainAbsolute && cloud.getAbs ? cloud.getAbs(mainKey) : cloud.get(mainKey))
   let mainAdopted = false
   const remoteDoc = r.ok ? r.body.toString('utf8') : ''
@@ -207,7 +257,32 @@ export async function pull(cloud, store, { device, mainFile, mainKey = 'main/MEM
       mainAdded += 1
       conflicts += 1
     }
-    const m = mergeMainDoc(readFileSync(mainFile, 'utf8'), remoteDoc)
+    // 非更新记录节（身份/规则/关系）：
+    // 本机没动、云端动过 → 采用云端整份（再并更新记录）；
+    // 本机动过、云端没动 → 保留本机；
+    // 两边都动过 → 不覆盖，留冲突件。
+    let workDoc = readFileSync(mainFile, 'utf8')
+    const base = readMainBase(store.root)
+    if (!sameNonLogSections(workDoc, remoteDoc)) {
+      const localChanged = base === null ? true : withoutUpdateLog(workDoc) !== base
+      const remoteChanged = base === null ? true : withoutUpdateLog(remoteDoc) !== base
+      if (base !== null && !localChanged && remoteChanged) {
+        workDoc = mergeMainDoc(remoteDoc, workDoc).doc
+        writeFileSync(mainFile, workDoc, 'utf8')
+        mainAdded += 1
+        log({ why: 'main-sections-adopted', file: mainFile })
+      } else if (base !== null && !remoteChanged) {
+        // 本机改过，保留本机
+      } else {
+        mainSectionsConflict = true
+        try {
+          mkdirSync(join(store.root, 'conflicts'), { recursive: true })
+          writeFileSync(join(store.root, 'conflicts', `conflict-main-sections-${Date.now()}.md`), remoteDoc)
+        } catch { /* 冲突件写不上不挡拉取 */ }
+        log({ why: 'main-sections-conflict', file: mainFile })
+      }
+    }
+    const m = mergeMainDoc(workDoc, remoteDoc)
     if (m.added > 0) {
       writeFileSync(mainFile, m.doc, 'utf8')
       mainAdded = m.added
@@ -224,14 +299,22 @@ export async function pull(cloud, store, { device, mainFile, mainKey = 'main/MEM
       removed = a.removed
     }
   }
+  // 两边非日志节已对齐时，记下共同基准，供下次判断哪边改过。
+  if (r.ok && mainFile && existsSync(mainFile)) {
+    try {
+      const cur = readFileSync(mainFile, 'utf8')
+      if (sameNonLogSections(cur, remoteDoc)) writeMainBase(store.root, cur)
+    } catch { /* 忽略 */ }
+  }
 
-  return { eventsAdded: fresh.length, mainAdded, conflicts, removed, tombstones: tombs.length }
+  return { eventsAdded: fresh.length, mainAdded, conflicts, removed, tombstones: tombs.length, tombstoneList: tombs, mainSectionsConflict }
 }
 
 /** 锚点上传：只传云端还没有的；同名已存在就不动（锚点只增不改）。 */
-export async function pushAnchors(cloud, dir, { prefix = 'xiaoyu/anchors/' } = {}) {
+export async function pushAnchors(cloud, dir, { prefix = 'xiaoyu/anchors/', tombstones = [] } = {}) {
   if (!existsSync(dir)) return { uploaded: 0, skipped: 0 }
-  const files = readdirSync(dir).filter((f) => f.endsWith('.md'))
+  const dead = new Set((tombstones || []).map((t) => String(t && t.id ? t.id : t)).filter((x) => x.endsWith('.md')))
+  const files = readdirSync(dir).filter((f) => f.endsWith('.md') && !dead.has(f))
   const listAbs = cloud.listAbs ? await cloud.listAbs(prefix) : []
   const have = new Set(listAbs.map((k) => k.slice(prefix.length)))
   let uploaded = 0

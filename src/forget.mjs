@@ -44,6 +44,33 @@ export function lastUsedMap(root) {
   return map
 }
 
+/**
+ * 提取时间序列（ACT-R base-level 的输入）。
+ *
+ * 判据（2026-12-19 定，用语料量的）：
+ * - 按「天」去重：同一天被召回 390 次和 1 次是一回事。
+ * - **只算「用上」，不算「被召回」**：召回 3208 次里只有 71 次真写进了回复（2.2%），
+ *   其余 97.8% 是白召回。把召回当提取，等于给噪音发强度。
+ */
+export function buildHits(root) {
+  const hits = new Map()
+  const seen = new Set()
+  for (const r of readJsonl(statePath(root, 'usages.jsonl'))) {
+    // 只认 acted-on（MemUse 的 Influence 顶档）。referenced / none 都不算加固。
+    if (r.kind !== 'acted-on') continue
+    if (!r.id || !r.at) continue
+    const n = Date.parse(r.at)
+    if (!Number.isFinite(n)) continue
+    const day = String(r.at).slice(0, 10)
+    const key = `${r.id}|${day}`
+    if (seen.has(key)) continue // 同一天只算一次
+    seen.add(key)
+    if (!hits.has(r.id)) hits.set(r.id, { times: [] })
+    hits.get(r.id).times.push(r.at)
+  }
+  return hits
+}
+
 /** 待沉候选：超 30 天没被确认使用，且不是高显著 */
 export function planSink(items, lastUsed, { now = Date.now(), days = SINK_AFTER_DAYS } = {}) {
   const out = []
